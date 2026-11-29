@@ -388,10 +388,11 @@ impl Game {
     }
 
     fn master_id(&self) -> Option<i32> {
-        self.players
-            .iter()
-            .find(|p| p.role == NodeRole::Master)
-            .map(|p| p.id)
+        self.rel.links.get(&self.master_addr?)?.peer_id
+    }
+
+    fn addressed_from(&self, msg: &Message, peer: i32) -> bool {
+        msg.sender_id == Some(peer) && msg.receiver_id == Some(self.my_id)
     }
 
     fn deputy(&self) -> Option<&PlayerInfo> {
@@ -935,110 +936,77 @@ impl Game {
         Ok(())
     }
 
-    /// Входящие на NORMAL/DEPUTY: мир принимается только от выбранного MASTER.
-    /// Исключение для другого endpoint — объявление преемника от известного DEPUTY.
+    /// NORMAL/DEPUTY принимает запросы от выбранного ведущего либо уведомление
+    /// о смене ведущего от известного заместителя.
     fn p_message(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: Message) -> Flow {
-        let from_master = Some(from) == self.master_addr;
-        if !from_master {
-            // Смена ведущего: заместитель сообщает, что взял управление на себя.
-            if let Body::RoleChange {
-                sender: Some(NodeRole::Master),
-                order,
-                ..
-            } = msg.body
-                && self.deputy().and_then(|d| d.addr) == Some(from)
-            {
-                return self.p_switch_master(cx, from, &msg, order);
-            }
-            return Flow::Continue;
+        if self.master_addr != Some(from) {
+            return self.p_switch_master(cx, from, &msg);
         }
-        if msg.receiver_id.is_some_and(|r| r != self.my_id) {
+        let Some(peer) = self.master_id().filter(|&id| self.addressed_from(&msg, id)) else {
+            return Flow::Continue;
+        };
+        if !matches!(
+            msg.body,
+            Body::Ping | Body::State(_) | Body::Error { .. } | Body::RoleChange { .. }
+        ) {
             return Flow::Continue;
         }
         self.failover_used = false;
         self.rel.touch(from, cx.now);
-        let peer = self.master_id();
+        if !accept_request(
+            &mut self.rel,
+            cx,
+            from,
+            &msg,
+            Some(self.my_id),
+            Some(peer),
+            &self.name,
+        ) {
+            return Flow::Continue;
+        }
+        self.p_apply_request(cx, msg.body)
+    }
 
-        match msg.body {
-            Body::Ping => {
-                accept_request(
-                    &mut self.rel,
-                    cx,
-                    from,
-                    &msg,
-                    Some(self.my_id),
-                    peer,
-                    &self.name,
-                );
-            }
-            Body::State(ref s) => {
-                if accept_request(
-                    &mut self.rel,
-                    cx,
-                    from,
-                    &msg,
-                    Some(self.my_id),
-                    peer,
-                    &self.name,
-                ) && s.order > self.order
-                    && let Err(why) = self.apply_state(cx, s.clone())
-                {
+    fn p_apply_request(&mut self, cx: &mut Ctx, body: Body) -> Flow {
+        match body {
+            Body::State(s) if s.order > self.order => {
+                if let Err(why) = self.apply_state(cx, s) {
                     return Flow::Ended(why);
                 }
             }
-            Body::Error { ref text, .. } => {
-                if accept_request(
-                    &mut self.rel,
-                    cx,
-                    from,
-                    &msg,
-                    Some(self.my_id),
-                    peer,
-                    &self.name,
-                ) {
-                    cx.ev.push(Event::Failure(text.clone()));
-                }
-            }
+            Body::Error { text, .. } => cx.ev.push(Event::Failure(text)),
             Body::RoleChange {
-                sender,
-                receiver,
+                sender: Some(NodeRole::Normal),
+                receiver: Some(NodeRole::Master),
                 order,
-            } if accept_request(
-                &mut self.rel,
-                cx,
-                from,
-                &msg,
-                Some(self.my_id),
-                peer,
-                &self.name,
-            ) =>
-            {
-                match (sender, receiver) {
-                    (Some(NodeRole::Normal), Some(NodeRole::Master))
-                        if self.role == NodeRole::Deputy =>
-                    {
-                        return self.become_master(cx, Some(order));
-                    }
-                    (_, Some(NodeRole::Deputy)) if order >= self.order => {
-                        self.role = NodeRole::Deputy;
-                    }
-                    _ => {}
-                }
-            }
+            } if self.role == NodeRole::Deputy => return self.become_master(cx, Some(order)),
+            Body::RoleChange {
+                receiver: Some(NodeRole::Deputy),
+                order,
+                ..
+            } if order >= self.order => self.role = NodeRole::Deputy,
             _ => {}
         }
         Flow::Continue
     }
 
     /// Заместитель взял управление: переключаем все запросы на него.
-    fn p_switch_master(
-        &mut self,
-        cx: &mut Ctx,
-        from: SocketAddrV4,
-        msg: &Message,
-        order: i32,
-    ) -> Flow {
-        let deputy_id = self.deputy().map(|d| d.id);
+    fn p_switch_master(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: &Message) -> Flow {
+        let Body::RoleChange {
+            sender: Some(NodeRole::Master),
+            order,
+            ..
+        } = msg.body
+        else {
+            return Flow::Continue;
+        };
+        let Some(deputy) = self
+            .deputy()
+            .filter(|d| d.addr == Some(from) && self.addressed_from(msg, d.id))
+        else {
+            return Flow::Continue;
+        };
+        let deputy_id = Some(deputy.id);
         if !accept_request(
             &mut self.rel,
             cx,
@@ -1108,8 +1076,9 @@ impl Game {
         let next = graceful_order
             .filter(|&n| n >= min_next)
             .unwrap_or(min_next);
+        let old_id = self.master_id();
         let old_addr = self.master_addr.take();
-        if let Some(old_id) = self.master_id()
+        if let Some(old_id) = old_id
             && old_id != self.my_id
         {
             self.remove_player(old_id);

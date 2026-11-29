@@ -1882,6 +1882,91 @@ fn states_apply_in_order_and_old_ones_are_ignored() {
 }
 
 #[test]
+fn participant_checks_both_master_ids_before_acknowledging_or_applying_state() {
+    let mut sim = Sim::new(2, 60);
+    sim.host(0, "g", "A");
+    sim.join(1, 0, "g", "B", PlayerStatus::Viewing);
+    sim.run(600);
+    let before = sim.view(1).order;
+    let state = Message {
+        seq: 5000,
+        sender_id: Some(sim.view(0).my_id),
+        receiver_id: Some(sim.view(1).my_id),
+        game_name: Some("g".into()),
+        body: Body::State(StateMsg {
+            order: before + 1,
+            snakes: vec![],
+            foods: vec![],
+            players: sim.view(0).players.to_vec(),
+            next_player_id: 3,
+        }),
+    };
+    let now = sim.now;
+    let player = &mut sim.nodes[1].node;
+    for (sender_id, receiver_id) in [
+        (None, state.receiver_id),
+        (Some(9), state.receiver_id),
+        (state.sender_id, None),
+        (state.sender_id, Some(9)),
+    ] {
+        let wrong = Message {
+            sender_id,
+            receiver_id,
+            ..state.clone()
+        };
+        player.on_datagram(now, addr_of(0), false, &encode(&wrong).unwrap());
+        assert!(player.drain_out().is_empty());
+        assert_eq!(player.game_view().unwrap().order, before);
+    }
+    player.on_datagram(now, addr_of(0), false, &encode(&state).unwrap());
+    assert_eq!(player.game_view().unwrap().order, before + 1);
+    assert_eq!(player.drain_out().len(), 1);
+}
+
+#[test]
+fn promotion_requires_deputy_ids_and_routes_commands_before_the_first_state() {
+    let mut sim = Sim::new(3, 61);
+    sim.host(0, "g", "A");
+    sim.join(1, 0, "g", "B", PlayerStatus::Viewing);
+    sim.run(600);
+    sim.join(2, 0, "g", "C", PlayerStatus::Viewing);
+    sim.run(600);
+    assert_eq!(sim.view(1).role, NodeRole::Deputy);
+    let now = sim.now;
+    let promotion = Message {
+        seq: 5000,
+        sender_id: Some(sim.view(1).my_id),
+        receiver_id: Some(sim.view(2).my_id),
+        game_name: Some("g".into()),
+        body: Body::RoleChange {
+            sender: Some(NodeRole::Master),
+            receiver: None,
+            order: sim.view(2).order + 1,
+        },
+    };
+    let player = &mut sim.nodes[2].node;
+    let wrong = Message {
+        sender_id: Some(1),
+        ..promotion.clone()
+    };
+    player.on_datagram(now, addr_of(1), false, &encode(&wrong).unwrap());
+    assert_eq!(player.game_view().unwrap().master, Some(addr_of(0)));
+    assert!(player.drain_out().is_empty());
+
+    player.on_datagram(now, addr_of(1), false, &encode(&promotion).unwrap());
+    assert_eq!(player.game_view().unwrap().master, Some(addr_of(1)));
+    player.command(now, Command::ToggleWatch);
+    assert!(player.drain_out().iter().any(|out| match out {
+        Out::Unicast(to, bytes) if *to == addr_of(1) => {
+            let msg = decode(bytes).unwrap();
+            matches!(msg.body, Body::StatusChange(PlayerStatus::Playing))
+                && msg.receiver_id == promotion.sender_id
+        }
+        _ => false,
+    }));
+}
+
+#[test]
 fn many_unique_ids_across_leave_and_rejoin() {
     let mut sim = Sim::new(3, 21);
     sim.host(0, "g", "A");
