@@ -614,6 +614,53 @@ mod tests {
     }
 
     #[test]
+    fn join_ack_requires_both_assigned_ids() {
+        let mut ob = Outbox::new(10);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        let join = Message {
+            sender_id: None,
+            receiver_id: None,
+            body: Body::Join {
+                ptype: wire::PlayerType::Human,
+                player_name: "B".into(),
+                game_name: "g".into(),
+                status: wire::PlayerStatus::Viewing,
+            },
+            ..ping_msg()
+        };
+        let sent = rel
+            .send_request(&mut ob, now, addr(1), Kind::Control, join)
+            .unwrap();
+        for (sender_id, receiver_id) in [(Some(1), None), (None, Some(2))] {
+            let incomplete = Message {
+                sender_id,
+                receiver_id,
+                ..ack_for(&sent)
+            };
+            assert!(rel.on_ack(now, addr(1), &incomplete).is_none());
+        }
+        let ack = Message {
+            sender_id: Some(1),
+            receiver_id: Some(2),
+            ..ack_for(&sent)
+        };
+        assert!(rel.on_ack(now, addr(1), &ack).is_some());
+    }
+
+    #[test]
+    fn status_error_cannot_cancel_other_types_of_request() {
+        let mut ob = Outbox::new(10);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        let sent = rel
+            .send_request(&mut ob, now, addr(1), Kind::Steer, ping_msg())
+            .unwrap();
+        assert!(!rel.reject_status_change(addr(1), sent.seq));
+        assert!(rel.on_ack(now, addr(1), &ack_for(&sent)).is_some());
+    }
+
+    #[test]
     fn rejected_join_can_be_acknowledged_without_a_sender_id() {
         let mut ob = Outbox::new(10);
         let mut rel = Reliable::new();
