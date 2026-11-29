@@ -443,6 +443,22 @@ impl Reliable {
         Some(link.pending.remove(i))
     }
 
+    /// Error от проверенного MASTER заменяет ACK только для указанной смены статуса.
+    pub fn reject_status_change(&mut self, from: SocketAddrV4, request_seq: i64) -> bool {
+        let Some(link) = self.links.get_mut(&from) else {
+            return false;
+        };
+        let Some(i) = link
+            .pending
+            .iter()
+            .position(|p| p.msg.seq == request_seq && matches!(p.msg.body, Body::StatusChange(_)))
+        else {
+            return false;
+        };
+        link.pending.remove(i);
+        true
+    }
+
     /// Повторы, Ping и поиск недоступных соседей. Возвращает адреса, от которых
     /// слишком давно ничего нет; что с ними делать, решает вызывающий.
     pub fn tick(

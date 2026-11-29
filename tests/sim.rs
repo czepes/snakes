@@ -1882,6 +1882,64 @@ fn states_apply_in_order_and_old_ones_are_ignored() {
 }
 
 #[test]
+fn status_error_stops_only_the_request_it_names() {
+    let mut sim = Sim::new(2, 63);
+    sim.host(0, "g", "A");
+    sim.join(1, 0, "g", "B", PlayerStatus::Viewing);
+    sim.run(600);
+    let now = sim.now;
+    let player = &mut sim.nodes[1].node;
+    player.command(now, Command::ToggleWatch);
+    player.command(now, Command::ToggleWatch);
+    let requests: Vec<_> = player
+        .drain_out()
+        .into_iter()
+        .filter_map(|out| match out {
+            Out::Unicast(to, bytes) if to == addr_of(0) => {
+                let msg = decode(&bytes).unwrap();
+                matches!(msg.body, Body::StatusChange(_)).then_some(msg)
+            }
+            _ => None,
+        })
+        .collect();
+    let [first, second] = requests.as_slice() else {
+        panic!("ожидались два запроса")
+    };
+    let error = Message {
+        seq: 5000,
+        sender_id: first.receiver_id,
+        receiver_id: first.sender_id,
+        game_name: first.game_name.clone(),
+        body: Body::Error {
+            request_seq: first.seq,
+            text: "нет места".into(),
+        },
+    };
+    player.on_datagram(now, addr_of(0), false, &encode(&error).unwrap());
+    let reply = player.drain_out();
+    let [Out::Unicast(to, bytes)] = reply.as_slice() else {
+        panic!("ожидался ACK ошибки")
+    };
+    assert_eq!(*to, addr_of(0));
+    let ack = decode(bytes).unwrap();
+    assert!(matches!(ack.body, Body::Ack));
+    assert_eq!(ack.seq, error.seq);
+    assert!(
+        player
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, Event::Failure(why) if why == "нет места"))
+    );
+    player.on_tick(now + Duration::from_millis(100));
+    let replies = player.drain_out();
+    let [Out::Unicast(to, bytes)] = replies.as_slice() else {
+        panic!("должен повторяться только второй запрос")
+    };
+    assert_eq!(*to, addr_of(0));
+    assert_eq!(&decode(bytes).unwrap(), second);
+}
+
+#[test]
 fn replayed_leave_requires_original_ids_even_after_removal() {
     let mut sim = Sim::new(2, 62);
     sim.host(0, "g", "A");

@@ -906,17 +906,21 @@ impl Game {
         ) {
             return Flow::Continue;
         }
-        self.p_apply_request(cx, msg.body)
+        self.p_apply_request(cx, from, msg.body)
     }
 
-    fn p_apply_request(&mut self, cx: &mut Ctx, body: Body) -> Flow {
+    fn p_apply_request(&mut self, cx: &mut Ctx, from: SocketAddrV4, body: Body) -> Flow {
         match body {
             Body::State(s) if s.order > self.order => {
                 if let Err(why) = self.apply_state(cx, s) {
                     return Flow::Ended(why);
                 }
             }
-            Body::Error { text, .. } => cx.ev.push(Event::Failure(text)),
+            Body::Error { request_seq, text }
+                if self.rel.reject_status_change(from, request_seq) =>
+            {
+                cx.ev.push(Event::Failure(text));
+            }
             Body::RoleChange {
                 sender: Some(NodeRole::Normal),
                 receiver: Some(NodeRole::Master),
