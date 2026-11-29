@@ -1882,6 +1882,57 @@ fn states_apply_in_order_and_old_ones_are_ignored() {
 }
 
 #[test]
+fn status_requests_wait_for_room_and_report_backpressure() {
+    let mut sim = Sim::new(2, 64);
+    sim.host(0, "g", "A");
+    sim.join(1, 0, "g", "B", PlayerStatus::Viewing);
+    sim.run(600);
+    let now = sim.now;
+    let player = &mut sim.nodes[1].node;
+    player.drain_events();
+    for _ in 0..129 {
+        player.command(now, Command::ToggleWatch);
+    }
+    let requests = player.drain_out();
+    assert_eq!(requests.len(), 64);
+    let events = player.drain_events();
+    let [Event::Failure(why)] = events.as_slice() else {
+        panic!("ожидалось одно сообщение о перегрузке");
+    };
+    assert!(why.contains("Слишком много запросов"));
+
+    let Out::Unicast(_, first) = &requests[0] else {
+        panic!("ожидался unicast")
+    };
+    let Out::Unicast(_, last) = &requests[63] else {
+        panic!("ожидался unicast")
+    };
+    let first = decode(first).unwrap();
+    let last = decode(last).unwrap();
+    let ack = Message {
+        seq: first.seq,
+        sender_id: first.receiver_id,
+        receiver_id: first.sender_id,
+        game_name: first.game_name,
+        body: Body::Ack,
+    };
+    player.on_datagram(now, addr_of(0), false, &encode(&ack).unwrap());
+    player.on_tick(now);
+    let replies = player.drain_out();
+    let [Out::Unicast(to, bytes)] = replies.as_slice() else {
+        panic!("ожидался отложенный запрос")
+    };
+    assert_eq!(*to, addr_of(0));
+    assert_eq!(
+        decode(bytes).unwrap(),
+        Message {
+            seq: last.seq + 1,
+            ..last
+        }
+    );
+}
+
+#[test]
 fn status_error_stops_only_the_request_it_names() {
     let mut sim = Sim::new(2, 63);
     sim.host(0, "g", "A");

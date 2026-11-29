@@ -547,7 +547,7 @@ impl Game {
         receiver: Option<i32>,
         request: &Message,
         text: &str,
-    ) {
+    ) -> bool {
         let m = self.msg(
             receiver,
             Body::Error {
@@ -555,9 +555,12 @@ impl Game {
                 request_seq: request.seq,
             },
         );
-        if let Some(sent) = self.rel.send_request(cx.ob, cx.now, to, Kind::Control, m) {
-            self.rel.record(to, request, sent);
-        }
+        let Some(reply) = self.rel.send_request(cx.ob, cx.now, to, Kind::Control, m) else {
+            // Нет места даже до отправки. Не кешируем отказ: отправитель повторит запрос.
+            return false;
+        };
+        self.rel.record(to, request, reply);
+        true
     }
 
     /// Допуск endpoint: повтор в пределах окна возвращает прежний ответ,
@@ -675,9 +678,9 @@ impl Game {
             self.m_ack(cx, from, id, request);
             return Flow::Continue;
         }
-        self.m.status_seq.insert(id, request.seq);
         match self.set_status(cx, id, target) {
             Ok(changed) => {
+                self.m.status_seq.insert(id, request.seq);
                 self.m_ack(cx, from, id, request);
                 if changed {
                     return self.after_change(cx);
@@ -686,7 +689,11 @@ impl Game {
                 self.rel
                     .send_request(cx.ob, cx.now, from, Kind::State, state);
             }
-            Err(why) => self.m_error(cx, from, Some(id), request, why),
+            Err(why) => {
+                if self.m_error(cx, from, Some(id), request, why) {
+                    self.m.status_seq.insert(id, request.seq);
+                }
+            }
         }
         Flow::Continue
     }
@@ -1196,7 +1203,15 @@ impl Game {
             }
         } else if let Some(to) = self.master_addr {
             let m = self.msg(self.master_id(), Body::StatusChange(target));
-            self.rel.send_request(cx.ob, cx.now, to, Kind::Control, m);
+            if self
+                .rel
+                .send_request(cx.ob, cx.now, to, Kind::Control, m)
+                .is_none()
+            {
+                cx.ev.push(Event::Failure(
+                    "Слишком много запросов к ведущему: попробуйте ещё раз".into(),
+                ));
+            }
         }
         Flow::Continue
     }
@@ -1419,11 +1434,7 @@ impl Node {
             order: g.order,
             leaving: g.leaving.is_some(),
             master: g.master_addr,
-            status_pending: g.rel.links.values().any(|l| {
-                l.pending
-                    .iter()
-                    .any(|p| matches!(p.msg.body, Body::StatusChange(_)))
-            }),
+            status_pending: g.rel.status_pending(),
         })
     }
 

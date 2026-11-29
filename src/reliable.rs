@@ -13,7 +13,7 @@
 //! снаружи, поэтому внутри достаточно ключа endpoint. Удаление связи из `links`
 //! не удаляет окно: старый Leave не должен исполниться заново после повторного входа.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,9 @@ pub const LINK_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Ширина окна дедупликации по `msg_seq`.
 pub const SEQ_WINDOW: i64 = 1024;
 pub const MAX_PENDING: usize = 64;
+/// Бюджет ещё не отправленных операций; для смены роли оставляем два места.
+const MAX_DEFERRED: usize = 64;
+const HANDOVER_RESERVE: usize = 2;
 /// Предел числа endpoint'ов с собственным окном (защита памяти).
 pub const MAX_WINDOWS: usize = 64;
 
@@ -189,10 +192,12 @@ pub struct Pending {
 /// подтверждения Error на отклонённый Join. Для таких адресатов `ping` выключен.
 #[derive(Debug)]
 pub struct Link {
-    pub pending: Vec<Pending>,
+    pending: Vec<Pending>,
+    deferred: VecDeque<Message>,
+    deferred_state: Option<Message>,
     pub last_rx: Instant,
     pub last_tx: Instant,
-    pub max_req_sent: i64,
+    max_req_sent: i64,
     /// ID участника по ту сторону, если он известен.
     pub peer_id: Option<i32>,
     /// Нужно ли слать Ping при простое (только для зарегистрированных участников).
@@ -203,11 +208,151 @@ impl Link {
     fn new(now: Instant) -> Self {
         Link {
             pending: Vec::new(),
+            deferred: VecDeque::new(),
+            deferred_state: None,
             last_rx: now,
             last_tx: now,
             max_req_sent: -1,
             peer_id: None,
             ping: false,
+        }
+    }
+
+    fn status_pending(&self) -> bool {
+        self.pending
+            .iter()
+            .map(|p| &p.msg)
+            .chain(&self.deferred)
+            .any(|msg| matches!(msg.body, Body::StatusChange(_)))
+    }
+
+    fn replacement(&self, kind: Kind) -> Option<usize> {
+        self.pending.iter().position(|p| match kind {
+            Kind::Control => self.pending.len() == MAX_PENDING && p.kind != Kind::Control,
+            Kind::Steer | Kind::State => p.kind == kind,
+            Kind::Ping => false,
+        })
+    }
+
+    fn can_defer(&self, msg: &Message) -> bool {
+        let reserve = match msg.body {
+            Body::RoleChange { .. } | Body::State(_) => HANDOVER_RESERVE,
+            _ => 0,
+        };
+        self.deferred.len() < MAX_DEFERRED + reserve
+    }
+
+    fn defer(&mut self, ob: &mut Outbox, kind: Kind, mut msg: Message) -> Option<Message> {
+        match kind {
+            Kind::Control if self.can_defer(&msg) => {
+                msg.seq = ob.seq()?;
+                self.deferred.push_back(msg.clone());
+                Some(msg)
+            }
+            Kind::State => {
+                self.deferred_state = Some(msg);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn schedule(
+        &mut self,
+        ob: &mut Outbox,
+        now: Instant,
+        to: SocketAddrV4,
+        kind: Kind,
+        mut msg: Message,
+    ) -> Option<Message> {
+        let replace = self.replacement(kind);
+        let defer =
+            !self.deferred.is_empty() || (self.pending.len() == MAX_PENDING && replace.is_none());
+        if defer {
+            return self.defer(ob, kind, msg);
+        }
+        msg.seq = ob.seq()?;
+        if let Some(i) = replace {
+            self.pending.remove(i);
+        }
+        if kind == Kind::State {
+            self.deferred_state = None;
+        }
+        self.send_first(ob, now, to, kind, msg.clone());
+        Some(msg)
+    }
+
+    fn send_first(
+        &mut self,
+        ob: &mut Outbox,
+        now: Instant,
+        to: SocketAddrV4,
+        kind: Kind,
+        msg: Message,
+    ) {
+        debug_assert!(self.pending.len() < MAX_PENDING);
+        ob.unicast(to, &msg);
+        self.last_tx = now;
+        self.max_req_sent = msg.seq;
+        self.pending.push(Pending {
+            msg,
+            kind,
+            last_sent: now,
+        });
+    }
+
+    fn retry_due(&mut self, ob: &mut Outbox, now: Instant, addr: SocketAddrV4) {
+        self.pending
+            .retain(|p| p.msg.seq > self.max_req_sent.saturating_sub(SEQ_WINDOW));
+        for p in &mut self.pending {
+            if now.duration_since(p.last_sent) >= RESEND_AFTER {
+                ob.unicast(addr, &p.msg);
+                p.last_sent = now;
+                self.last_tx = now;
+            }
+        }
+    }
+
+    fn flush_deferred(
+        &mut self,
+        ob: &mut Outbox,
+        now: Instant,
+        addr: SocketAddrV4,
+        window: Option<&mut Window>,
+    ) {
+        let mut window = window;
+        while self.pending.len() < MAX_PENDING
+            && let Some(msg) = self.deferred.pop_front()
+        {
+            if let Some(w) = window.as_deref_mut() {
+                w.complete(&msg);
+            }
+            self.send_first(ob, now, addr, Kind::Control, msg);
+        }
+        if self.pending.len() < MAX_PENDING
+            && let Some(state) = self.deferred_state.take()
+        {
+            self.schedule(ob, now, addr, Kind::State, state);
+        }
+    }
+
+    fn ping_if_idle(
+        &mut self,
+        ob: &mut Outbox,
+        now: Instant,
+        addr: SocketAddrV4,
+        game: &str,
+        my_id: Option<i32>,
+    ) {
+        if self.ping && self.pending.is_empty() && now.duration_since(self.last_tx) >= PING_AFTER {
+            let msg = Message {
+                seq: 0,
+                sender_id: my_id,
+                receiver_id: self.peer_id,
+                game_name: Some(game.to_owned()),
+                body: Body::Ping,
+            };
+            self.schedule(ob, now, addr, Kind::Ping, msg);
         }
     }
 }
@@ -217,7 +362,7 @@ impl Link {
 struct CachedReply {
     sender_id: Option<i32>,
     receiver_id: Option<i32>,
-    reply: Message,
+    reply: Option<Message>,
 }
 
 enum Seen<'a> {
@@ -252,7 +397,7 @@ impl Window {
                 if (cached.sender_id, cached.receiver_id)
                     == (request.sender_id, request.receiver_id) =>
             {
-                Seen::Duplicate(&cached.reply)
+                cached.reply.as_ref().map_or(Seen::Ignore, Seen::Duplicate)
             }
             Some(_) => Seen::Ignore,
             None => Seen::New,
@@ -261,7 +406,7 @@ impl Window {
 
     /// Запоминает результат допустимого нового запроса и сдвигает окно при необходимости.
     /// Старые записи удаляются по номеру, а не по времени поступления.
-    fn record(&mut self, request: &Message, reply: Message) {
+    fn record(&mut self, request: &Message, reply: Option<Message>) {
         let seq = request.seq;
         self.replies.insert(
             seq,
@@ -281,6 +426,16 @@ impl Window {
             } else {
                 break;
             }
+        }
+    }
+
+    /// У отложенного Error ответ появляется в кеше только после первой отправки.
+    fn complete(&mut self, reply: &Message) {
+        if let Body::Error { request_seq, .. } = reply.body
+            && let Some(cached) = self.replies.get_mut(&request_seq)
+            && cached.reply.is_none()
+        {
+            cached.reply = Some(reply.clone());
         }
     }
 }
@@ -346,55 +501,33 @@ impl Reliable {
     }
 
     pub fn record(&mut self, addr: SocketAddrV4, request: &Message, reply: Message) {
+        let deferred = matches!(reply.body, Body::Error { .. })
+            && self
+                .links
+                .get(&addr)
+                .is_some_and(|l| l.deferred.iter().any(|m| m.seq == reply.seq));
         self.windows
             .entry(addr)
             .or_insert_with(Window::new)
-            .record(request, reply);
+            .record(request, (!deferred).then_some(reply));
     }
 
-    /// Ставит сообщение в очередь на подтверждение и отправляет его сразу.
-    /// Возвращает отправленное сообщение с присвоенным `msg_seq`, либо `None`
-    /// при исчерпании счётчика.
-    ///
-    /// Steer/State вытесняют прежние сообщения своего типа, Ping не дублируется.
-    /// Управляющие запросы не вытесняются: они представляют отдельные операции,
-    /// тогда как для курса и снимка достаточно самого свежего значения.
+    /// Принимает управляющий запрос, даже если тот должен подождать первой
+    /// отправки. Возвращает сообщение с присвоенным `msg_seq`; `None` означает,
+    /// что номер не назначен (например, отложен обычный снимок).
     pub fn send_request(
         &mut self,
         ob: &mut Outbox,
         now: Instant,
         to: SocketAddrV4,
         kind: Kind,
-        mut msg: Message,
+        msg: Message,
     ) -> Option<Message> {
-        let link = self.links.entry(to).or_insert_with(|| Link::new(now));
-        match kind {
-            Kind::Steer | Kind::State => link.pending.retain(|p| p.kind != kind),
-            Kind::Ping => {
-                if let Some(p) = link.pending.iter().find(|p| p.kind == Kind::Ping) {
-                    return Some(p.msg.clone());
-                }
-            }
-            Kind::Control => {}
-        }
-        while link.pending.len() >= MAX_PENDING {
-            match link.pending.iter().position(|p| p.kind != Kind::Control) {
-                Some(i) => {
-                    link.pending.remove(i);
-                }
-                None => break,
-            }
-        }
-        msg.seq = ob.seq()?;
-        ob.unicast(to, &msg);
-        link.last_tx = now;
-        link.max_req_sent = msg.seq;
-        link.pending.push(Pending {
-            msg: msg.clone(),
-            kind,
-            last_sent: now,
-        });
-        Some(msg)
+        self.link(to, now).schedule(ob, now, to, kind, msg)
+    }
+
+    pub fn status_pending(&self) -> bool {
+        self.links.values().any(Link::status_pending)
     }
 
     /// Отправляет ACK на запрос и возвращает его (его сохраняют в окне для повторов).
@@ -470,45 +603,9 @@ impl Reliable {
     ) -> Vec<SocketAddrV4> {
         let mut dead = Vec::new();
         for (&addr, link) in self.links.iter_mut() {
-            let max_sent = link.max_req_sent;
-            // Запрос, после которого ушло ≥ окна новых, больше не повторяем.
-            link.pending
-                .retain(|p| p.msg.seq > max_sent.saturating_sub(SEQ_WINDOW));
-
-            let mut sent = false;
-            for p in link.pending.iter_mut() {
-                if now.duration_since(p.last_sent) >= RESEND_AFTER {
-                    ob.unicast(addr, &p.msg);
-                    p.last_sent = now;
-                    sent = true;
-                }
-            }
-            if sent {
-                link.last_tx = now;
-            }
-
-            let has_ping = link.pending.iter().any(|p| p.kind == Kind::Ping);
-            if link.ping
-                && !has_ping
-                && now.duration_since(link.last_tx) >= PING_AFTER
-                && let Some(seq) = ob.seq()
-            {
-                let msg = Message {
-                    seq,
-                    sender_id: my_id,
-                    receiver_id: link.peer_id,
-                    game_name: Some(game.to_owned()),
-                    body: Body::Ping,
-                };
-                ob.unicast(addr, &msg);
-                link.last_tx = now;
-                link.max_req_sent = msg.seq;
-                link.pending.push(Pending {
-                    msg,
-                    kind: Kind::Ping,
-                    last_sent: now,
-                });
-            }
+            link.retry_due(ob, now, addr);
+            link.flush_deferred(ob, now, addr, self.windows.get_mut(&addr));
+            link.ping_if_idle(ob, now, addr, game, my_id);
 
             if now.duration_since(link.last_rx) >= LINK_TIMEOUT {
                 dead.push(addr);
@@ -531,6 +628,9 @@ impl Reliable {
             p.msg.receiver_id = new_peer_id;
             // Повторяем сразу, не дожидаясь очередного периода.
             p.last_sent = now.checked_sub(RESEND_AFTER).unwrap_or(now);
+        }
+        for msg in link.deferred.iter_mut().chain(&mut link.deferred_state) {
+            msg.receiver_id = new_peer_id;
         }
         link.peer_id = new_peer_id;
         link.last_rx = now;
@@ -574,9 +674,9 @@ mod tests {
         let mut w = Window::new();
         let request = |seq| Message { seq, ..ping_msg() };
         assert!(matches!(w.classify(&request(5)), Seen::New));
-        w.record(&request(5), ack_for(&request(5)));
+        w.record(&request(5), Some(ack_for(&request(5))));
         assert!(matches!(w.classify(&request(5)), Seen::Duplicate(_)));
-        w.record(&request(2000), ack_for(&request(2000)));
+        w.record(&request(2000), Some(ack_for(&request(2000))));
         assert!(matches!(w.classify(&request(5)), Seen::Ignore));
         assert!(matches!(w.classify(&request(1500)), Seen::New));
         assert!(matches!(
@@ -782,6 +882,257 @@ mod tests {
             rel.on_ack(t0 + RESEND_AFTER, addr(1), &ack_for(&sent))
                 .is_some()
         );
+    }
+
+    fn take_unicasts(ob: &mut Outbox, to: SocketAddrV4) -> Vec<Message> {
+        std::mem::take(&mut ob.out)
+            .into_iter()
+            .map(|out| {
+                let Out::Unicast(addr, bytes) = out else {
+                    panic!("ожидался unicast");
+                };
+                assert_eq!(addr, to);
+                wire::decode(&bytes).unwrap()
+            })
+            .collect()
+    }
+
+    fn fill_with_controls(rel: &mut Reliable, ob: &mut Outbox, now: Instant) -> Vec<Message> {
+        (0..64)
+            .map(|_| {
+                rel.send_request(
+                    ob,
+                    now,
+                    addr(1),
+                    Kind::Control,
+                    Message {
+                        body: Body::StatusChange(wire::PlayerStatus::Viewing),
+                        ..ping_msg()
+                    },
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn full_link_defers_control_in_order_and_ignores_ack_before_send() {
+        let mut ob = Outbox::new(0);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        rel.link(addr(1), now).ping = true;
+        let active = fill_with_controls(&mut rel, &mut ob, now);
+        assert_eq!(take_unicasts(&mut ob, addr(1)), active);
+        let first = rel
+            .send_request(
+                &mut ob,
+                now,
+                addr(1),
+                Kind::Control,
+                Message {
+                    body: Body::StatusChange(wire::PlayerStatus::Playing),
+                    ..ping_msg()
+                },
+            )
+            .unwrap();
+        let second = rel
+            .send_request(
+                &mut ob,
+                now,
+                addr(1),
+                Kind::Control,
+                Message {
+                    body: Body::Leave,
+                    ..ping_msg()
+                },
+            )
+            .unwrap();
+        assert!(take_unicasts(&mut ob, addr(1)).is_empty());
+        assert!(rel.on_ack(now, addr(1), &ack_for(&first)).is_none());
+        assert!(!rel.reject_status_change(addr(1), first.seq));
+        assert!(
+            rel.send_request(&mut ob, now, addr(1), Kind::Steer, ping_msg())
+                .is_none()
+        );
+        assert!(ob.out.is_empty());
+        rel.tick(&mut ob, now + RESEND_AFTER, "g", Some(1));
+        assert_eq!(take_unicasts(&mut ob, addr(1)), active);
+
+        for (acked, next) in [(&active[0], first), (&active[1], second)] {
+            let later = now + RESEND_AFTER;
+            assert!(rel.on_ack(later, addr(1), &ack_for(acked)).is_some());
+            rel.tick(&mut ob, later, "g", Some(1));
+            assert_eq!(take_unicasts(&mut ob, addr(1)), vec![next]);
+        }
+    }
+
+    #[test]
+    fn full_link_replaces_steer_then_control_takes_its_slot() {
+        let mut ob = Outbox::new(0);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        let mut active = fill_with_controls(&mut rel, &mut ob, now);
+        let acked = active.pop().unwrap();
+        assert!(rel.on_ack(now, addr(1), &ack_for(&acked)).is_some());
+        let old = rel
+            .send_request(&mut ob, now, addr(1), Kind::Steer, ping_msg())
+            .unwrap();
+        let steering = Message {
+            body: Body::Steer(wire::Dir::Down),
+            ..ping_msg()
+        };
+        let newest = rel
+            .send_request(&mut ob, now, addr(1), Kind::Steer, steering)
+            .unwrap();
+        assert!(rel.on_ack(now, addr(1), &ack_for(&old)).is_none());
+        let control = rel
+            .send_request(
+                &mut ob,
+                now,
+                addr(1),
+                Kind::Control,
+                Message {
+                    body: Body::Leave,
+                    ..ping_msg()
+                },
+            )
+            .unwrap();
+        assert!(rel.on_ack(now, addr(1), &ack_for(&newest)).is_none());
+        assert!(
+            rel.send_request(
+                &mut ob,
+                now,
+                addr(1),
+                Kind::Ping,
+                Message {
+                    body: Body::Ping,
+                    ..ping_msg()
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(take_unicasts(&mut ob, addr(1)).last(), Some(&control));
+        active.push(control);
+        rel.tick(&mut ob, now + RESEND_AFTER, "g", Some(1));
+        assert_eq!(take_unicasts(&mut ob, addr(1)), active);
+    }
+
+    #[test]
+    fn deferred_error_cannot_be_replayed_until_first_sent() {
+        let mut ob = Outbox::new(0);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        let active = fill_with_controls(&mut rel, &mut ob, now);
+        ob.out.clear();
+        let request = Message {
+            seq: 77,
+            ..ping_msg()
+        };
+        let error = rel
+            .send_request(
+                &mut ob,
+                now,
+                addr(1),
+                Kind::Control,
+                Message {
+                    body: Body::Error {
+                        text: "нет места".into(),
+                        request_seq: request.seq,
+                    },
+                    ..ping_msg()
+                },
+            )
+            .unwrap();
+        rel.record(addr(1), &request, error.clone());
+        assert!(!rel.new_request(&mut ob, now, addr(1), &request));
+        assert!(ob.out.is_empty());
+
+        assert!(rel.on_ack(now, addr(1), &ack_for(&active[0])).is_some());
+        rel.tick(&mut ob, now, "g", Some(1));
+        assert_eq!(take_unicasts(&mut ob, addr(1)), vec![error.clone()]);
+        assert!(!rel.new_request(&mut ob, now, addr(1), &request));
+        assert_eq!(take_unicasts(&mut ob, addr(1)), vec![error]);
+    }
+
+    #[test]
+    fn retarget_at_capacity_retries_sent_controls_and_preserves_deferred_control() {
+        let mut ob = Outbox::new(0);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        let new_master = |m: Message| Message {
+            receiver_id: Some(7),
+            ..m
+        };
+        let active: Vec<_> = fill_with_controls(&mut rel, &mut ob, now)
+            .into_iter()
+            .map(new_master)
+            .collect();
+        let deferred = new_master(
+            rel.send_request(
+                &mut ob,
+                now,
+                addr(1),
+                Kind::Control,
+                Message {
+                    body: Body::Leave,
+                    ..ping_msg()
+                },
+            )
+            .unwrap(),
+        );
+        ob.out.clear();
+        let later = now + LINK_TIMEOUT;
+        rel.retarget(addr(1), addr(2), Some(7), later);
+        rel.tick(&mut ob, later, "g", Some(1));
+        assert_eq!(take_unicasts(&mut ob, addr(2)), active);
+        assert!(rel.on_ack(later, addr(2), &ack_for(&active[0])).is_some());
+        rel.tick(&mut ob, later, "g", Some(1));
+        assert_eq!(take_unicasts(&mut ob, addr(2)), vec![deferred]);
+    }
+
+    #[test]
+    fn latest_state_waits_for_room_without_overtaking_controls() {
+        let mut ob = Outbox::new(0);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        let active = fill_with_controls(&mut rel, &mut ob, now);
+        ob.out.clear();
+        let control = rel
+            .send_request(
+                &mut ob,
+                now,
+                addr(1),
+                Kind::Control,
+                Message {
+                    body: Body::Leave,
+                    ..ping_msg()
+                },
+            )
+            .unwrap();
+        let snapshot = |order| Message {
+            body: Body::State(wire::StateMsg {
+                order,
+                snakes: vec![],
+                foods: vec![],
+                players: vec![],
+                next_player_id: 3,
+            }),
+            ..ping_msg()
+        };
+        rel.send_request(&mut ob, now, addr(1), Kind::State, snapshot(1));
+        rel.send_request(&mut ob, now, addr(1), Kind::State, snapshot(2));
+        assert!(ob.out.is_empty());
+        assert!(rel.on_ack(now, addr(1), &ack_for(&active[0])).is_some());
+        rel.tick(&mut ob, now, "g", Some(1));
+        assert_eq!(take_unicasts(&mut ob, addr(1)), vec![control.clone()]);
+
+        assert!(rel.on_ack(now, addr(1), &ack_for(&active[1])).is_some());
+        rel.tick(&mut ob, now, "g", Some(1));
+        let latest = Message {
+            seq: control.seq + 1,
+            ..snapshot(2)
+        };
+        assert_eq!(take_unicasts(&mut ob, addr(1)), vec![latest]);
     }
 
     #[test]
