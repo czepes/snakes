@@ -29,7 +29,7 @@ use animations::{Animations, BoardViewport};
 
 use crate::node::{Command, Event, GameView, Node, PhaseKind};
 use crate::wire::{
-    Config, Dir, MAX_SNAKES, NodeRole, PlayerStatus, valid_game_name, valid_player_name,
+    Config, Dir, MAX_SNAKES, NodeRole, PlayerInfo, PlayerStatus, valid_game_name, valid_player_name,
 };
 
 const PALETTE: [Color; 6] = [
@@ -40,6 +40,42 @@ const PALETTE: [Color; 6] = [
     Color::Magenta,
     Color::LightBlue,
 ];
+
+/// Места в палитре заняты до выхода участника, даже если его змейка исчезла.
+#[derive(Default)]
+struct PlayerColors([Option<i32>; PALETTE.len()]);
+
+impl PlayerColors {
+    fn update(&mut self, players: &[PlayerInfo]) {
+        for slot in &mut self.0 {
+            *slot = slot.filter(|id| players.iter().any(|p| p.id == *id));
+        }
+        let mut newcomers: Vec<_> = players
+            .iter()
+            .map(|p| p.id)
+            .filter(|&id| self.slot(id).is_none())
+            .collect();
+        newcomers.sort_unstable();
+        for (slot, id) in self
+            .0
+            .iter_mut()
+            .filter(|slot| slot.is_none())
+            .zip(newcomers)
+        {
+            *slot = Some(id);
+        }
+    }
+
+    fn slot(&self, id: i32) -> Option<usize> {
+        self.0.iter().position(|slot| *slot == Some(id))
+    }
+}
+
+fn palette_color(slot: Option<usize>, offset: usize) -> Color {
+    slot.map_or(Color::DarkGray, |index| {
+        PALETTE[(index + offset) % PALETTE.len()]
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -136,6 +172,7 @@ pub struct Ui {
     form: CreateForm,
     name_buf: String,
     msg: Option<Msg>,
+    player_colors: PlayerColors,
     /// Общий локальный сдвиг сохраняет различие цветов участников.
     palette_offset: usize,
     show_direction: bool,
@@ -157,6 +194,7 @@ impl Ui {
             form,
             name_buf: String::new(),
             msg: None,
+            player_colors: PlayerColors::default(),
             palette_offset: 0,
             show_direction: false,
             animations: Animations::new(enabled),
@@ -190,7 +228,10 @@ impl Ui {
         match ev {
             Event::Notice(s) => self.say(now, s, false),
             Event::Failure(s) => self.say(now, s, true),
-            Event::Joined => self.say(now, "Вы в игре", false),
+            Event::Joined => {
+                self.player_colors = PlayerColors::default();
+                self.say(now, "Вы в игре", false);
+            }
             Event::GameOver(s) => {
                 if !self.msg.as_ref().is_some_and(|m| m.error && m.until > now) {
                     self.say(now, s, false);
@@ -486,7 +527,10 @@ impl Ui {
         }
 
         let view = node.game_view();
-        self.animations.update(node.phase(), view.as_ref(), now);
+        let players = view.as_ref().map_or(&[][..], |v| v.players);
+        self.player_colors.update(players);
+        self.animations
+            .update(node.phase(), view.as_ref(), &self.player_colors, now);
 
         if self.draw_too_small(f, node) {
             return;
@@ -840,7 +884,7 @@ impl Ui {
 
         let mut occ: HashMap<(i32, i32), (Color, Option<Dir>)> = HashMap::new();
         for s in &v.world.snakes {
-            let color = player_color(v, s.owner, self.palette_offset);
+            let color = palette_color(self.player_colors.slot(s.owner), self.palette_offset);
             for (i, &c) in s.cells.iter().enumerate() {
                 occ.insert(c, (color, (i == 0).then_some(s.dir)));
             }
@@ -919,11 +963,13 @@ impl Ui {
         let rows: Vec<Row> = players
             .iter()
             .map(|p| {
-                let has_snake = v.world.snake(p.id).is_some();
-                let color = player_color(v, p.id, self.palette_offset);
+                let slot = v
+                    .world
+                    .snake(p.id)
+                    .and_then(|_| self.player_colors.slot(p.id));
                 let swatch = Span::styled(
                     "■ ",
-                    Style::new().fg(if has_snake { color } else { Color::DarkGray }),
+                    Style::new().fg(palette_color(slot, self.palette_offset)),
                 );
                 let me = if p.id == v.my_id { " (вы)" } else { "" };
                 let role = match p.role {
@@ -1016,14 +1062,6 @@ fn head_symbol(dir: Dir, cell_width: usize) -> &'static str {
         (Dir::Down, _) => ".",
         (Dir::Left, _) | (Dir::Right, _) => ":",
     }
-}
-
-fn player_color_index(v: &GameView, id: i32) -> usize {
-    v.players.iter().filter(|p| p.id < id).count()
-}
-
-fn player_color(v: &GameView, id: i32, palette_offset: usize) -> Color {
-    PALETTE[(player_color_index(v, id) + palette_offset) % PALETTE.len()]
 }
 
 /// Размеры видимой части поля: ширина клетки (1 или 2 столбца), клеток по ширине и высоте.

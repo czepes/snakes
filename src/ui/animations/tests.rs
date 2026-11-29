@@ -4,6 +4,8 @@ use crate::wire::{Config, Dir, NodeRole, PlayerStatus};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
+const COLORS: PlayerColors = PlayerColors([Some(1), Some(2), None, None, None, None]);
+
 fn snake(owner: i32, cells: &[Cell]) -> Snake {
     Snake {
         owner,
@@ -49,7 +51,7 @@ fn disabled_animations_do_not_track_state_or_change_the_frame() {
         PhaseKind::InGame,
         PhaseKind::Lobby,
     ] {
-        animations.update(phase, Some(&view), now);
+        animations.update(phase, Some(&view), &COLORS, now);
         terminal
             .draw(|f| {
                 let area = f.area();
@@ -125,14 +127,14 @@ fn screen_transitions_work_in_both_directions_and_clear_board_state() {
     let now = Instant::now();
     let world = world();
     let mut animations = Animations::new(true);
-    animations.update(PhaseKind::Lobby, None, now);
+    animations.update(PhaseKind::Lobby, None, &COLORS, now);
     assert!(animations.state.as_ref().unwrap().transition.is_none());
-    animations.update(PhaseKind::InGame, Some(&view(&world)), now);
+    animations.update(PhaseKind::InGame, Some(&view(&world)), &COLORS, now);
     let state = animations.state.as_ref().unwrap();
     assert!(state.transition.is_some());
     assert!(state.appearances.contains_key(&1));
     let later = now + Duration::from_millis(100);
-    animations.update(PhaseKind::InGame, Some(&view(&world)), later);
+    animations.update(PhaseKind::InGame, Some(&view(&world)), &COLORS, later);
     assert_eq!(
         animations
             .state
@@ -144,13 +146,18 @@ fn screen_transitions_work_in_both_directions_and_clear_board_state() {
             .started,
         now
     );
-    animations.update(PhaseKind::Lobby, None, later);
+    animations.update(PhaseKind::Lobby, None, &COLORS, later);
     let state = animations.state.as_ref().unwrap();
     assert_eq!(state.transition.as_ref().unwrap().started, later);
     assert!(
         state.snakes.is_empty() && state.food_effects.is_empty() && state.appearances.is_empty()
     );
-    animations.update(PhaseKind::Lobby, None, later + Duration::from_millis(300));
+    animations.update(
+        PhaseKind::Lobby,
+        None,
+        &COLORS,
+        later + Duration::from_millis(300),
+    );
     assert!(animations.state.as_ref().unwrap().transition.is_none());
 }
 
@@ -166,11 +173,11 @@ fn joining_cancellation_and_rejoining_reset_effects() {
         PhaseKind::Joining,
         PhaseKind::InGame,
     ] {
-        animations.update(phase, Some(&view(&world)), now);
+        animations.update(phase, Some(&view(&world)), &COLORS, now);
     }
     assert_eq!(animations.state.as_ref().unwrap().appearances.len(), 1);
-    animations.update(PhaseKind::Lobby, None, now);
-    animations.update(PhaseKind::InGame, Some(&view(&world)), now);
+    animations.update(PhaseKind::Lobby, None, &COLORS, now);
+    animations.update(PhaseKind::InGame, Some(&view(&world)), &COLORS, now);
     assert_eq!(animations.state.as_ref().unwrap().appearances.len(), 1);
     assert!(animations.state.as_ref().unwrap().departures.is_empty());
 }
@@ -180,19 +187,19 @@ fn snakes_appear_disappear_and_respawn_without_restarting_each_frame() {
     let now = Instant::now();
     let mut world = world();
     let mut state = State::default();
-    state.update_board(&view(&world), now);
-    state.update_board(&view(&world), now + Duration::from_millis(100));
+    state.update_board(&view(&world), &COLORS, now);
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(100));
     assert_eq!(state.appearances[&1].started, now);
     let cells = world.snakes[0].cells.clone();
     world.snakes.clear();
-    state.update_board(&view(&world), now + Duration::from_millis(200));
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(200));
     assert!(state.appearances.is_empty());
     assert_eq!(state.departures.len(), 1);
     assert_eq!(state.departures[0].snake.cells, cells);
-    state.update_board(&view(&world), now + Duration::from_millis(220));
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(220));
     assert_eq!(state.departures.len(), 1);
     world.snakes.push(snake(1, &[(7, 2), (6, 2)]));
-    state.update_board(&view(&world), now + Duration::from_millis(250));
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(250));
     assert_eq!(
         state.appearances[&1].started,
         now + Duration::from_millis(250)
@@ -204,12 +211,12 @@ fn food_effects_are_not_duplicated_and_stop_when_food_is_gone() {
     let now = Instant::now();
     let mut world = world();
     let mut state = State::default();
-    state.update_board(&view(&world), now);
-    state.update_board(&view(&world), now + Duration::from_millis(100));
+    state.update_board(&view(&world), &COLORS, now);
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(100));
     assert_eq!(state.food_effects.len(), 1);
     assert_eq!(state.food_effects[&(3, 2)].started, now);
     world.foods = vec![(8, 8)];
-    state.update_board(&view(&world), now + Duration::from_millis(200));
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(200));
     assert!(!state.food_effects.contains_key(&(3, 2)));
     assert!(state.food_effects.contains_key(&(8, 8)));
 }
@@ -221,13 +228,13 @@ fn eating_triggers_a_wave_even_at_maximum_length() {
     let mut state = State::default();
     world.snakes[0].cells = (0..32).map(|x| (x, 2)).collect();
     world.foods = vec![(0, 1)];
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     world.snakes[0].cells.pop_back();
     world.snakes[0].cells.push_front((0, 1));
     world.foods.clear();
-    state.update_board(&view(&world), now + Duration::from_millis(100));
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(100));
     assert_eq!(state.eat_waves[&1].len, 32);
-    state.update_board(&view(&world), now + Duration::from_millis(120));
+    state.update_board(&view(&world), &COLORS, now + Duration::from_millis(120));
     assert_eq!(
         state.eat_waves[&1].started,
         now + Duration::from_millis(100)
@@ -260,11 +267,11 @@ fn expired_effects_are_cleaned_up_after_a_long_rendering_pause() {
     let now = Instant::now();
     let mut world = world();
     let mut state = State::default();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     world.snakes.clear();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     assert_eq!(state.departures.len(), 1);
-    state.update_board(&view(&world), now + Duration::from_secs(60));
+    state.update_board(&view(&world), &COLORS, now + Duration::from_secs(60));
     assert!(
         state.departures.is_empty()
             && state.appearances.is_empty()
@@ -277,9 +284,9 @@ fn departure_does_not_overwrite_living_snakes_or_food() {
     let now = Instant::now();
     let mut world = world();
     let mut state = State::default();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     world.snakes.clear();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     world.foods = vec![(2, 2)];
     world.snakes.push(snake(2, &[(1, 2), (0, 2)]));
     // Проверяем только уход, без эффектов появления новой еды и змейки.
@@ -303,10 +310,10 @@ fn departure_is_clipped_to_visible_cells_and_preserves_border() {
     let now = Instant::now();
     let mut world = world();
     let mut state = State::default();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     world.snakes.clear();
     world.foods.clear();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     let area = Rect::new(4, 5, 12, 8);
     for cw in [1, 2] {
         let viewport = BoardViewport::new(area, (0, 0), (5, 6), cw);
@@ -337,10 +344,10 @@ fn palette_shift_recolors_departures_without_restarting_effects() {
     let now = Instant::now();
     let mut world = world();
     let mut state = State::default();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     world.snakes.clear();
     world.foods.clear();
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &PlayerColors::default(), now);
     let area = Rect::new(0, 0, 24, 12);
     for cw in [1, 2] {
         let viewport = BoardViewport::new(area, (0, 0), (10, 10), cw);
@@ -370,19 +377,20 @@ fn boom_survives_screen_changes_and_only_replaces_departures() {
         PhaseKind::Lobby,
         PhaseKind::InGame,
     ] {
-        animations.update(phase, Some(&view(&world)), now);
+        animations.update(phase, Some(&view(&world)), &COLORS, now);
         assert!(animations.state.as_ref().unwrap().boom);
     }
     let state = animations.state.as_ref().unwrap();
     assert_eq!(state.appearances[&1].effect.name(), "fade_from");
     world.snakes.clear();
-    animations.update(PhaseKind::InGame, Some(&view(&world)), now);
+    animations.update(PhaseKind::InGame, Some(&view(&world)), &COLORS, now);
     let state = animations.state.as_ref().unwrap();
     assert_eq!(state.departures.len(), 1);
     assert_eq!(state.departures[0].effect.effect.name(), "explode");
     animations.update(
         PhaseKind::InGame,
         Some(&view(&world)),
+        &COLORS,
         now + Duration::from_millis(100),
     );
     assert_eq!(
@@ -394,6 +402,7 @@ fn boom_survives_screen_changes_and_only_replaces_departures() {
     animations.update(
         PhaseKind::InGame,
         Some(&view(&world)),
+        &COLORS,
         now + Duration::from_secs(60),
     );
     assert!(animations.state.as_ref().unwrap().departures.is_empty());
@@ -409,9 +418,9 @@ fn explosion_scatters_colored_particles_without_touching_occupied_cells_or_borde
         boom: true,
         ..State::default()
     };
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     let cells = world.snakes.remove(0).cells;
-    state.update_board(&view(&world), now);
+    state.update_board(&view(&world), &COLORS, now);
     world.foods = vec![(3, 4), (4, 4), (5, 4)];
     world.snakes.push(snake(2, &[(2, 3), (3, 3), (4, 3)]));
     state.appearances.clear();

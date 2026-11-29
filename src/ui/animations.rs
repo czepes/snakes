@@ -15,6 +15,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Style};
 use tachyonfx::{CellFilter, Effect, Interpolation, Motion, fx};
 
+use super::{PlayerColors, palette_color};
 use crate::node::{GameView, PhaseKind};
 use crate::rules::Cell;
 
@@ -63,7 +64,7 @@ impl TimedEffect {
 struct SnakeSnapshot {
     cells: VecDeque<Cell>,
     /// Индекс без сдвига: даже исчезнувшие змейки следуют текущей палитре.
-    color_index: usize,
+    palette_slot: Option<usize>,
 }
 
 struct Departure {
@@ -97,8 +98,7 @@ impl Departure {
         // ограничивает их полем и не даёт эффекту стирать еду или живых змеек.
         let mut layer = Buffer::empty(visible);
         let mut source: Option<Rect> = None;
-        let color =
-            super::PALETTE[(self.snake.color_index + palette_offset) % super::PALETTE.len()];
+        let color = palette_color(self.snake.palette_slot, palette_offset);
         for &cell in &self.snake.cells {
             let Some(area) = viewport.cell_area(cell) else {
                 continue;
@@ -238,7 +238,13 @@ impl Animations {
         }
     }
 
-    pub(super) fn update(&mut self, phase: PhaseKind, view: Option<&GameView>, now: Instant) {
+    pub(super) fn update(
+        &mut self,
+        phase: PhaseKind,
+        view: Option<&GameView>,
+        colors: &PlayerColors,
+        now: Instant,
+    ) {
         let Some(state) = &mut self.state else { return };
         if state.phase != Some(phase) {
             let previous = state.phase;
@@ -270,7 +276,7 @@ impl Animations {
             state.transition = None;
         }
         if let Some(view) = view.filter(|_| phase == PhaseKind::InGame) {
-            state.update_board(view, now);
+            state.update_board(view, colors, now);
         }
     }
 
@@ -297,7 +303,7 @@ impl Animations {
 impl State {
     /// Сравнивает наблюдаемые снимки и удаляет завершённые эффекты. Исчезнувшие
     /// змейки ненадолго сохраняются отдельно для анимации ухода уже удалённого тела.
-    fn update_board(&mut self, v: &GameView, now: Instant) {
+    fn update_board(&mut self, v: &GameView, colors: &PlayerColors, now: Instant) {
         let foods: HashSet<_> = v.world.foods.iter().copied().collect();
         self.food_effects
             .retain(|cell, fx| foods.contains(cell) && fx.running(now));
@@ -321,7 +327,7 @@ impl State {
                     s.owner,
                     SnakeSnapshot {
                         cells: s.cells.clone(),
-                        color_index: super::player_color_index(v, s.owner),
+                        palette_slot: colors.slot(s.owner),
                     },
                 )
             })
@@ -413,6 +419,7 @@ impl State {
                 departure.render_explosion(buf, viewport, now, palette_offset, &occupied);
                 continue;
             }
+            let color = palette_color(departure.snake.palette_slot, palette_offset);
             for &cell in &departure.snake.cells {
                 // След исчезнувшей змейки не перекрывает новую еду и живые тела.
                 if occupied.contains(&cell) {
@@ -425,8 +432,6 @@ impl State {
                 if area.is_empty() {
                     continue;
                 }
-                let color = super::PALETTE
-                    [(departure.snake.color_index + palette_offset) % super::PALETTE.len()];
                 for x in area.left()..area.right() {
                     buf[(x, area.y)]
                         .set_symbol(if viewport.cell_width == 2 { " " } else { "█" })

@@ -346,7 +346,7 @@ fn palette_shift_keeps_all_players_distinct_regardless_of_ids_or_order() {
     let now = Instant::now();
     let mut node = Node::new(now, 42, 1);
     host(&mut node, now);
-    let mut view = node.game_view().unwrap();
+    let view = node.game_view().unwrap();
     let players: Vec<_> = [100, 3, 42, 7, 200, 12]
         .into_iter()
         .map(|id| {
@@ -357,19 +357,111 @@ fn palette_shift_keeps_all_players_distinct_regardless_of_ids_or_order() {
         .collect();
     assert_eq!(players.len(), MAX_PLAYERS);
     assert!(PALETTE.len() >= MAX_PLAYERS);
-    view.players = &players;
+    let mut colors_by_player = PlayerColors::default();
+    colors_by_player.update(&players);
     for offset in 0..PALETTE.len() {
         let mut colors = Vec::new();
         for player in &players {
-            let color = player_color(&view, player.id, offset);
+            let slot = colors_by_player.slot(player.id);
+            let color = palette_color(slot, offset);
+            assert!(PALETTE.contains(&color));
             assert!(!colors.contains(&color));
             colors.push(color);
-            assert_eq!(
-                color,
-                player_color(&view, player.id, offset + PALETTE.len())
-            );
-            assert_ne!(color, player_color(&view, player.id, offset + 1));
+            assert_eq!(color, palette_color(slot, offset + PALETTE.len()));
+            assert_ne!(color, palette_color(slot, offset + 1));
         }
+    }
+}
+
+fn player_swatch(buffer: &ratatui::buffer::Buffer, name: &str) -> Color {
+    buffer
+        .content
+        .chunks(usize::from(buffer.area.width))
+        .find_map(|row| {
+            let text: String = row.iter().map(|cell| cell.symbol()).collect();
+            let swatch = row.iter().find(|cell| cell.symbol() == "■")?;
+            text.contains(name).then_some(swatch.fg)
+        })
+        .expect("игрок должен быть в таблице")
+}
+
+#[test]
+fn remaining_player_keeps_board_and_sidebar_color_after_leave_and_rejoin() {
+    use crate::wire::{Body, Message, PlayerType, encode};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    for animated in [false, true] {
+        let now = Instant::now();
+        let mut node = Node::new(now, 42, 1);
+        host(&mut node, now);
+        let request = |node: &mut Node, port, seq, sender_id, body| {
+            let msg = Message {
+                seq,
+                sender_id,
+                receiver_id: Some(1),
+                game_name: Some("test".into()),
+                body,
+            };
+            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            node.on_datagram(now, addr, false, &encode(&msg).unwrap());
+        };
+        let join = |name: &str| Body::Join {
+            ptype: PlayerType::Human,
+            player_name: name.into(),
+            game_name: "test".into(),
+            status: PlayerStatus::Playing,
+        };
+        request(&mut node, 4002, 1, None, join("Лев"));
+        request(&mut node, 4003, 1, None, join("Нина"));
+
+        let mut ui = Ui::with_animations("Игрок".into(), animated);
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        let mut frame = |node: &Node, second| {
+            for at in [second, second + 1] {
+                terminal
+                    .draw(|f| ui.draw(f, node, now + Duration::from_secs(at), false))
+                    .unwrap();
+            }
+            terminal.backend().buffer().clone()
+        };
+
+        let before = frame(&node, 0);
+        let lev = player_swatch(&before, "Лев");
+        let nina = player_swatch(&before, "Нина");
+        assert_ne!(lev, nina);
+        assert!(before.content.iter().any(|cell| cell.bg == nina));
+
+        request(&mut node, 4002, 2, Some(2), Body::Leave);
+        let after = frame(&node, 2);
+        assert_eq!(player_swatch(&after, "Нина"), nina);
+        assert!(after.content.iter().any(|cell| cell.bg == nina));
+        assert!(!after.content.iter().any(|cell| cell.bg == lev));
+
+        request(&mut node, 4002, 3, None, join("Лев"));
+        let replaced = frame(&node, 4);
+        assert_eq!(player_swatch(&replaced, "Нина"), nina);
+        assert_eq!(player_swatch(&replaced, "Лев"), lev);
+
+        request(
+            &mut node,
+            4003,
+            2,
+            Some(3),
+            Body::StatusChange(PlayerStatus::Viewing),
+        );
+        assert_eq!(player_swatch(&frame(&node, 6), "Нина"), Color::DarkGray);
+        request(&mut node, 4005, 1, None, join("Мира"));
+        assert_ne!(player_swatch(&frame(&node, 8), "Мира"), nina);
+        request(
+            &mut node,
+            4003,
+            3,
+            Some(3),
+            Body::StatusChange(PlayerStatus::Playing),
+        );
+        let playing = frame(&node, 10);
+        assert_eq!(player_swatch(&playing, "Нина"), nina);
+        assert!(playing.content.iter().any(|cell| cell.bg == nina));
     }
 }
 
