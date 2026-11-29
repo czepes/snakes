@@ -24,7 +24,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{Catalog, Entry, GameKey, Source};
-use crate::reliable::{Fault, Kind, Out, Outbox, Reliable, Seen, confirms, describe};
+use crate::reliable::{Fault, Kind, Out, Outbox, Reliable, confirms, describe};
 use crate::rules::{Rng, Snake, World};
 use crate::wire::*;
 
@@ -257,23 +257,12 @@ fn accept_request(
     peer_id: Option<i32>,
     game: &str,
 ) -> bool {
-    match rel.classify(from, msg.seq) {
-        Seen::TooOld => false,
-        Seen::Duplicate(reply) => {
-            if let Some(r) = reply {
-                rel.resend_reply(cx.ob, cx.now, from, &r);
-            }
-            false
-        }
-        Seen::New => {
-            if !rel.can_admit(from) {
-                return false;
-            }
-            let ack = rel.send_ack(cx.ob, cx.now, from, msg.seq, (my_id, peer_id), game);
-            rel.record(from, msg.seq, Some(ack));
-            true
-        }
+    if !rel.new_request(cx.ob, cx.now, from, msg) {
+        return false;
     }
+    let ack = rel.send_ack(cx.ob, cx.now, from, msg.seq, (my_id, peer_id), game);
+    rel.record(from, msg, ack);
+    true
 }
 
 /// Проверяет снимок состояния и превращает его в мир. Проверка намеренно
@@ -556,76 +545,54 @@ impl Game {
         cx: &mut Ctx,
         to: SocketAddrV4,
         receiver: Option<i32>,
-        req_seq: i64,
+        request: &Message,
         text: &str,
     ) {
         let m = self.msg(
             receiver,
             Body::Error {
                 text: truncate_bytes(text, MAX_ERROR_TEXT),
-                request_seq: req_seq,
+                request_seq: request.seq,
             },
         );
         if let Some(sent) = self.rel.send_request(cx.ob, cx.now, to, Kind::Control, m) {
-            self.rel.record(to, req_seq, Some(sent));
+            self.rel.record(to, request, sent);
         }
     }
 
     /// Допуск endpoint: повтор в пределах окна возвращает прежний ответ,
     /// новый Join подключённого адреса — имеющийся ID. Новая змейка размещается
     /// только при допуске нового участника в статусе PLAYING.
-    fn m_join(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: Message) -> Flow {
-        match self.rel.classify(from, msg.seq) {
-            Seen::TooOld => return Flow::Continue,
-            Seen::Duplicate(reply) => {
-                if let Some(r) = reply {
-                    // Сообщение об ошибке уже повторяется из очереди; ACK повторяем сразу.
-                    if matches!(r.body, Body::Ack) {
-                        self.rel.resend_reply(cx.ob, cx.now, from, &r);
-                    }
-                }
-                return Flow::Continue;
-            }
-            Seen::New => {}
-        }
-        if !self.rel.can_admit(from) {
-            return Flow::Continue;
-        }
+    fn m_join(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: &Message) -> Flow {
         let Body::Join {
             ptype,
-            player_name,
+            ref player_name,
             status,
             ..
         } = msg.body
         else {
             return Flow::Continue;
         };
+        if msg.sender_id.is_some() || msg.receiver_id.is_some_and(|id| id != self.my_id) {
+            return Flow::Continue;
+        }
 
         // Уже подключённый endpoint получает прежний ID без новой змейки.
         if let Some(existing) = self.players.iter().find(|p| p.addr == Some(from)) {
-            let id = existing.id;
-            let ack = self.rel.send_ack(
-                cx.ob,
-                cx.now,
-                from,
-                msg.seq,
-                (Some(self.my_id), Some(id)),
-                &self.name,
-            );
-            self.rel.record(from, msg.seq, Some(ack));
+            self.m_ack(cx, from, existing.id, msg);
             return Flow::Continue;
         }
 
-        if !valid_player_name(&player_name) {
-            self.m_error(cx, from, None, msg.seq, "Недопустимое имя игрока");
+        if !valid_player_name(player_name) {
+            self.m_error(cx, from, None, msg, "Недопустимое имя игрока");
             return Flow::Continue;
         }
         if self.players.len() >= MAX_PLAYERS {
-            self.m_error(cx, from, None, msg.seq, "В игре нет свободных мест");
+            self.m_error(cx, from, None, msg, "В игре нет свободных мест");
             return Flow::Continue;
         }
         if self.next_id == i32::MAX {
-            self.m_error(cx, from, None, msg.seq, "Исчерпаны идентификаторы игроков");
+            self.m_error(cx, from, None, msg, "Исчерпаны идентификаторы игроков");
             return Flow::Continue;
         }
 
@@ -637,14 +604,14 @@ impl Game {
                 cx,
                 from,
                 None,
-                msg.seq,
+                msg,
                 "Нет места для змейки: можно только наблюдать",
             );
             return Flow::Continue;
         }
         self.next_id += 1;
         self.players.push(PlayerInfo {
-            name: player_name,
+            name: player_name.clone(),
             id,
             addr: Some(from),
             role: NodeRole::Normal,
@@ -656,59 +623,31 @@ impl Game {
         link.peer_id = Some(id);
         link.ping = true;
         link.last_rx = cx.now;
-        let ack = self.rel.send_ack(
-            cx.ob,
-            cx.now,
-            from,
-            msg.seq,
-            (Some(self.my_id), Some(id)),
-            &self.name,
-        );
-        self.rel.record(from, msg.seq, Some(ack));
-        cx.notice(format!(
-            "К игре присоединился «{}»",
-            self.players.last().map_or("", |p| p.name.as_str())
-        ));
+        self.m_ack(cx, from, id, msg);
+        cx.notice(format!("К игре присоединился «{player_name}»"));
         self.after_change(cx)
     }
 
-    /// Повтор Leave подтверждается и после удаления участника.
     fn m_sender(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: &Message) -> Option<PlayerInfo> {
-        match self.rel.classify(from, msg.seq) {
-            Seen::TooOld => return None,
-            Seen::Duplicate(reply) => {
-                if let Some(r) = reply {
-                    self.rel.resend_reply(cx.ob, cx.now, from, &r);
-                }
-                return None;
-            }
-            Seen::New => {}
-        }
         let player = self
             .players
             .iter()
-            .find(|p| p.addr == Some(from))
+            .find(|p| p.addr == Some(from) && self.addressed_from(msg, p.id))
             .cloned()?;
-        if msg.sender_id != Some(player.id)
-            || msg.receiver_id != Some(self.my_id)
-            || !self.rel.can_admit(from)
-        {
-            return None;
-        }
         self.rel.touch(from, cx.now);
         Some(player)
     }
 
-    fn m_ack(&mut self, cx: &mut Ctx, to: SocketAddrV4, id: i32, seq: i64) {
+    fn m_ack(&mut self, cx: &mut Ctx, to: SocketAddrV4, id: i32, request: &Message) {
         let ack = self.rel.send_ack(
             cx.ob,
             cx.now,
             to,
-            seq,
+            request.seq,
             (Some(self.my_id), Some(id)),
             &self.name,
         );
-        self.rel.record(to, seq, Some(ack));
+        self.rel.record(to, request, ack);
     }
 
     fn m_steer(&mut self, player: &PlayerInfo, seq: i64, dir: Dir) {
@@ -728,18 +667,18 @@ impl Game {
         cx: &mut Ctx,
         from: SocketAddrV4,
         id: i32,
-        seq: i64,
+        request: &Message,
         target: PlayerStatus,
     ) -> Flow {
         let last = self.m.status_seq.get(&id).copied().unwrap_or(-1);
-        if seq <= last {
-            self.m_ack(cx, from, id, seq);
+        if request.seq <= last {
+            self.m_ack(cx, from, id, request);
             return Flow::Continue;
         }
-        self.m.status_seq.insert(id, seq);
+        self.m.status_seq.insert(id, request.seq);
         match self.set_status(cx, id, target) {
             Ok(changed) => {
-                self.m_ack(cx, from, id, seq);
+                self.m_ack(cx, from, id, request);
                 if changed {
                     return self.after_change(cx);
                 }
@@ -747,29 +686,32 @@ impl Game {
                 self.rel
                     .send_request(cx.ob, cx.now, from, Kind::State, state);
             }
-            Err(why) => self.m_error(cx, from, Some(id), seq, why),
+            Err(why) => self.m_error(cx, from, Some(id), request, why),
         }
         Flow::Continue
     }
 
     fn m_message(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: Message) -> Flow {
+        if !self.rel.new_request(cx.ob, cx.now, from, &msg) {
+            return Flow::Continue;
+        }
         if matches!(msg.body, Body::Join { .. }) {
-            return self.m_join(cx, from, msg);
+            return self.m_join(cx, from, &msg);
         }
         let Some(player) = self.m_sender(cx, from, &msg) else {
             return Flow::Continue;
         };
         match msg.body {
-            Body::Ping => self.m_ack(cx, from, player.id, msg.seq),
+            Body::Ping => self.m_ack(cx, from, player.id, &msg),
             Body::Steer(dir) => {
                 self.m_steer(&player, msg.seq, dir);
-                self.m_ack(cx, from, player.id, msg.seq);
+                self.m_ack(cx, from, player.id, &msg);
             }
             Body::StatusChange(target) => {
-                return self.m_status(cx, from, player.id, msg.seq, target);
+                return self.m_status(cx, from, player.id, &msg, target);
             }
             Body::Leave => {
-                self.m_ack(cx, from, player.id, msg.seq);
+                self.m_ack(cx, from, player.id, &msg);
                 cx.notice(format!("«{}» вышел из игры", player.name));
                 self.remove_player(player.id);
                 return self.after_change(cx);

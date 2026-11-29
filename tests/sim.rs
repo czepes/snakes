@@ -1882,6 +1882,50 @@ fn states_apply_in_order_and_old_ones_are_ignored() {
 }
 
 #[test]
+fn replayed_leave_requires_original_ids_even_after_removal() {
+    let mut sim = Sim::new(2, 62);
+    sim.host(0, "g", "A");
+    sim.join(1, 0, "g", "B", PlayerStatus::Viewing);
+    sim.run(600);
+    let now = sim.now;
+    let leave = Message {
+        seq: 5000,
+        sender_id: Some(sim.view(1).my_id),
+        receiver_id: Some(sim.view(0).my_id),
+        game_name: Some("g".into()),
+        body: Body::Leave,
+    };
+    let master = &mut sim.nodes[0].node;
+    master.on_datagram(now, addr_of(1), false, &encode(&leave).unwrap());
+    assert_eq!(master.game_view().unwrap().players.len(), 1);
+    let first = master.drain_out();
+    assert_eq!(first.len(), 1);
+    for (sender_id, receiver_id) in [
+        (None, leave.receiver_id),
+        (Some(9), leave.receiver_id),
+        (leave.sender_id, None),
+        (leave.sender_id, Some(9)),
+    ] {
+        let wrong = Message {
+            sender_id,
+            receiver_id,
+            ..leave.clone()
+        };
+        master.on_datagram(now, addr_of(1), false, &encode(&wrong).unwrap());
+        assert!(master.drain_out().is_empty());
+    }
+    master.on_datagram(now, addr_of(1), false, &encode(&leave).unwrap());
+    let replay = master.drain_out();
+    let [Out::Unicast(to, reply)] = replay.as_slice() else {
+        panic!("ожидался сохранённый ACK");
+    };
+    let Out::Unicast(first_to, first_reply) = &first[0] else {
+        unreachable!()
+    };
+    assert_eq!((to, reply), (first_to, first_reply));
+}
+
+#[test]
 fn participant_checks_both_master_ids_before_acknowledging_or_applying_state() {
     let mut sim = Sim::new(2, 60);
     sim.host(0, "g", "A");

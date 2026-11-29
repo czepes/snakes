@@ -212,25 +212,26 @@ impl Link {
     }
 }
 
-/// Результат проверки входящего запроса по окну дедупликации.
+/// Ответ на принятый запрос сохраняет исходные ID даже после выхода участника.
 #[derive(Debug)]
-pub enum Seen {
-    New,
-    /// Повтор: нужно повторить сохранённый ответ (если он был) и не обрабатывать запрос заново.
-    Duplicate(Option<Message>),
-    /// Номер ниже окна: молча игнорируем.
-    TooOld,
+struct CachedReply {
+    sender_id: Option<i32>,
+    receiver_id: Option<i32>,
+    reply: Message,
 }
 
-/// Окно последних 1024 номеров запросов и сохранённые ответы на них.
-///
+enum Seen<'a> {
+    New,
+    Duplicate(&'a Message),
+    Ignore,
+}
+
+/// Окно последних 1024 номеров запросов и сохранённых ответов на них.
 /// Это диапазон номеров, а не очередь из 1024 пакетов: пропуски разрешены.
-/// `Some(None)` в `replies` означает уже принятый запрос без сохранённого ответа,
-/// отсутствие ключа — ещё не встречавшийся номер (если он не ниже окна).
 #[derive(Debug)]
-pub struct Window {
+struct Window {
     high: i64,
-    replies: BTreeMap<i64, Option<Message>>,
+    replies: BTreeMap<i64, CachedReply>,
 }
 
 impl Window {
@@ -242,20 +243,34 @@ impl Window {
     }
 
     /// Проверяет номер без изменения окна: неверный пакет не должен сдвигать `high`.
-    pub fn classify(&self, seq: i64) -> Seen {
-        if self.high >= 0 && seq <= self.high - SEQ_WINDOW {
-            return Seen::TooOld;
+    fn classify(&self, request: &Message) -> Seen<'_> {
+        if self.high >= 0 && request.seq <= self.high - SEQ_WINDOW {
+            return Seen::Ignore;
         }
-        match self.replies.get(&seq) {
-            Some(reply) => Seen::Duplicate(reply.clone()),
+        match self.replies.get(&request.seq) {
+            Some(cached)
+                if (cached.sender_id, cached.receiver_id)
+                    == (request.sender_id, request.receiver_id) =>
+            {
+                Seen::Duplicate(&cached.reply)
+            }
+            Some(_) => Seen::Ignore,
             None => Seen::New,
         }
     }
 
     /// Запоминает результат допустимого нового запроса и сдвигает окно при необходимости.
     /// Старые записи удаляются по номеру, а не по времени поступления.
-    pub fn record(&mut self, seq: i64, reply: Option<Message>) {
-        self.replies.insert(seq, reply);
+    fn record(&mut self, request: &Message, reply: Message) {
+        let seq = request.seq;
+        self.replies.insert(
+            seq,
+            CachedReply {
+                sender_id: request.sender_id,
+                receiver_id: request.receiver_id,
+                reply,
+            },
+        );
         if seq > self.high {
             self.high = seq;
         }
@@ -306,17 +321,35 @@ impl Reliable {
         self.windows.contains_key(&addr) || self.windows.len() < MAX_WINDOWS
     }
 
-    pub fn classify(&self, addr: SocketAddrV4, seq: i64) -> Seen {
-        self.windows
-            .get(&addr)
-            .map_or(Seen::New, |w| w.classify(seq))
+    /// Повторяем прежний ответ до проверки текущего членства. Только новый
+    /// допустимый запрос может занять место в окне.
+    pub fn new_request(
+        &mut self,
+        ob: &mut Outbox,
+        now: Instant,
+        from: SocketAddrV4,
+        request: &Message,
+    ) -> bool {
+        match self
+            .windows
+            .get(&from)
+            .map_or(Seen::New, |w| w.classify(request))
+        {
+            Seen::New => self.can_admit(from),
+            Seen::Duplicate(reply) => {
+                ob.unicast(from, reply);
+                self.mark_sent(from, now);
+                false
+            }
+            Seen::Ignore => false,
+        }
     }
 
-    pub fn record(&mut self, addr: SocketAddrV4, seq: i64, reply: Option<Message>) {
+    pub fn record(&mut self, addr: SocketAddrV4, request: &Message, reply: Message) {
         self.windows
             .entry(addr)
             .or_insert_with(Window::new)
-            .record(seq, reply);
+            .record(request, reply);
     }
 
     /// Ставит сообщение в очередь на подтверждение и отправляет его сразу.
@@ -383,21 +416,11 @@ impl Reliable {
             body: Body::Ack,
         };
         ob.unicast(to, &ack);
-        if let Some(link) = self.links.get_mut(&to) {
-            link.last_tx = now;
-        }
+        self.mark_sent(to, now);
         ack
     }
 
-    /// Повторяет сохранённый ответ на дубликат запроса.
-    pub fn resend_reply(
-        &mut self,
-        ob: &mut Outbox,
-        now: Instant,
-        to: SocketAddrV4,
-        reply: &Message,
-    ) {
-        ob.unicast(to, reply);
+    fn mark_sent(&mut self, to: SocketAddrV4, now: Instant) {
         if let Some(link) = self.links.get_mut(&to) {
             link.last_tx = now;
         }
@@ -533,14 +556,21 @@ mod tests {
     #[test]
     fn window_rejects_old_and_replays_duplicates() {
         let mut w = Window::new();
-        assert!(matches!(w.classify(5), Seen::New));
-        w.record(5, None);
-        assert!(matches!(w.classify(5), Seen::Duplicate(None)));
-        w.record(2000, None);
-        assert!(matches!(w.classify(5), Seen::TooOld));
-        assert!(matches!(w.classify(1500), Seen::New));
-        assert!(matches!(w.classify(2000 - SEQ_WINDOW), Seen::TooOld));
-        assert!(matches!(w.classify(2000 - SEQ_WINDOW + 1), Seen::New));
+        let request = |seq| Message { seq, ..ping_msg() };
+        assert!(matches!(w.classify(&request(5)), Seen::New));
+        w.record(&request(5), ack_for(&request(5)));
+        assert!(matches!(w.classify(&request(5)), Seen::Duplicate(_)));
+        w.record(&request(2000), ack_for(&request(2000)));
+        assert!(matches!(w.classify(&request(5)), Seen::Ignore));
+        assert!(matches!(w.classify(&request(1500)), Seen::New));
+        assert!(matches!(
+            w.classify(&request(2000 - SEQ_WINDOW)),
+            Seen::Ignore
+        ));
+        assert!(matches!(
+            w.classify(&request(2000 - SEQ_WINDOW + 1)),
+            Seen::New
+        ));
     }
 
     #[test]
