@@ -270,6 +270,21 @@ impl Window {
     }
 }
 
+/// Сопоставляет ACK с исходящим запросом; endpoint проверяет вызывающий.
+/// На Join выдаются ID, а при подтверждении отказа на Join ещё нет ID отправителя.
+pub(crate) fn confirms(ack: &Message, request: &Message) -> bool {
+    if !matches!(ack.body, Body::Ack)
+        || ack.seq != request.seq
+        || ack.game_name != request.game_name
+    {
+        return false;
+    }
+    if matches!(request.body, Body::Join { .. }) {
+        return ack.sender_id.is_some() && ack.receiver_id.is_some();
+    }
+    ack.sender_id == request.receiver_id && ack.receiver_id == request.sender_id
+}
+
 /// Доставка для одной сессии: связи можно удалять, окна повторов живут до её конца.
 #[derive(Default)]
 pub struct Reliable {
@@ -397,11 +412,11 @@ impl Reliable {
 
     /// Обрабатывает ACK: снимает подтверждённое сообщение с повторов.
     /// Не записывает его в окно запросов: номер ACK принадлежит нашей, а не чужой
-    /// последовательности. Имя игры и контекст отправителя проверяет вызывающий.
-    pub fn on_ack(&mut self, now: Instant, from: SocketAddrV4, seq: i64) -> Option<Pending> {
+    /// последовательности. Несопоставленный ACK не обновляет таймер связи.
+    pub fn on_ack(&mut self, now: Instant, from: SocketAddrV4, ack: &Message) -> Option<Pending> {
         let link = self.links.get_mut(&from)?;
+        let i = link.pending.iter().position(|p| confirms(ack, &p.msg))?;
         link.last_rx = now;
-        let i = link.pending.iter().position(|p| p.msg.seq == seq)?;
         Some(link.pending.remove(i))
     }
 
@@ -505,6 +520,16 @@ mod tests {
         }
     }
 
+    fn ack_for(request: &Message) -> Message {
+        Message {
+            seq: request.seq,
+            sender_id: request.receiver_id,
+            receiver_id: request.sender_id,
+            game_name: request.game_name.clone(),
+            body: Body::Ack,
+        }
+    }
+
     #[test]
     fn window_rejects_old_and_replays_duplicates() {
         let mut w = Window::new();
@@ -535,11 +560,35 @@ mod tests {
         assert_eq!(ob.out.len(), 2);
 
         assert!(
-            rel.on_ack(t0 + Duration::from_millis(130), addr(1), 10)
+            rel.on_ack(t0 + Duration::from_millis(130), addr(1), &ack_for(&sent))
                 .is_some()
         );
         rel.tick(&mut ob, t0 + Duration::from_millis(400), "g", Some(1));
         assert_eq!(ob.out.len(), 2, "после ACK повторов нет");
+    }
+
+    #[test]
+    fn rejected_join_can_be_acknowledged_without_a_sender_id() {
+        let mut ob = Outbox::new(10);
+        let mut rel = Reliable::new();
+        let now = Instant::now();
+        let mut error = ping_msg();
+        error.receiver_id = None;
+        error.body = Body::Error {
+            text: "full".into(),
+            request_seq: 42,
+        };
+        let sent = rel
+            .send_request(&mut ob, now, addr(1), Kind::Control, error)
+            .unwrap();
+        let ack = ack_for(&sent);
+        assert!(ack.sender_id.is_none());
+        let wrong = Message {
+            sender_id: Some(2),
+            ..ack.clone()
+        };
+        assert!(rel.on_ack(now, addr(1), &wrong).is_none());
+        assert!(rel.on_ack(now, addr(1), &ack).is_some());
     }
 
     #[test]
@@ -636,7 +685,10 @@ mod tests {
         };
         assert_eq!(*to, addr(1));
         assert_eq!(wire::decode(bytes).unwrap().seq, sent.seq);
-        assert!(rel.on_ack(t0 + RESEND_AFTER, addr(1), sent.seq).is_some());
+        assert!(
+            rel.on_ack(t0 + RESEND_AFTER, addr(1), &ack_for(&sent))
+                .is_some()
+        );
     }
 
     #[test]

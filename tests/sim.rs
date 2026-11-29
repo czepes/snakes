@@ -1291,6 +1291,14 @@ fn master_handover_waits_for_each_ack_in_order() {
         body: Body::Ack,
     };
     master.on_datagram(now, addr_of(2), false, &encode(&ack(state.seq)).unwrap());
+    for (sender_id, receiver_id) in [(None, Some(1)), (Some(2), Some(9))] {
+        let wrong = Message {
+            sender_id,
+            receiver_id,
+            ..ack(state.seq)
+        };
+        master.on_datagram(now, addr_of(1), false, &encode(&wrong).unwrap());
+    }
     assert!(master.drain_out().is_empty());
     let retry_time = now + Duration::from_millis(100);
     master.on_tick(retry_time);
@@ -1341,6 +1349,94 @@ fn master_handover_waits_for_each_ack_in_order() {
     );
     master.on_tick(retry_time);
     assert_eq!(master.phase(), PhaseKind::Lobby);
+}
+
+#[test]
+fn unmatched_ack_does_not_keep_a_participant_connected() {
+    let mut sim = Sim::new(2, 58);
+    sim.host(0, "g", "A");
+    sim.join(1, 0, "g", "B", PlayerStatus::Viewing);
+    sim.run(600);
+    assert_eq!(sim.view(1).role, NodeRole::Deputy);
+    let now = sim.now;
+    let deputy = &mut sim.nodes[1].node;
+    let unmatched = Message {
+        seq: i64::MAX,
+        sender_id: Some(1),
+        receiver_id: Some(2),
+        game_name: Some("g".into()),
+        body: Body::Ack,
+    };
+    deputy.on_datagram(
+        now + Duration::from_millis(900),
+        addr_of(0),
+        false,
+        &encode(&unmatched).unwrap(),
+    );
+    deputy.on_tick(now + Duration::from_millis(1000));
+    assert_eq!(deputy.game_view().unwrap().role, NodeRole::Master);
+}
+
+#[test]
+fn leave_retries_until_an_ack_matches_game_and_ids() {
+    let mut sim = Sim::new(2, 59);
+    sim.host(0, "g", "A");
+    sim.join(1, 0, "g", "B", PlayerStatus::Viewing);
+    sim.run(600);
+    let now = sim.now;
+    let player = &mut sim.nodes[1].node;
+    player.command(now, Command::Leave);
+    let leave = player
+        .drain_out()
+        .into_iter()
+        .find_map(|out| match out {
+            Out::Unicast(to, bytes) if to == addr_of(0) => {
+                let msg = decode(&bytes).unwrap();
+                matches!(msg.body, Body::Leave).then_some(msg)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let ack = Message {
+        seq: leave.seq,
+        sender_id: leave.receiver_id,
+        receiver_id: leave.sender_id,
+        game_name: leave.game_name.clone(),
+        body: Body::Ack,
+    };
+    for (i, wrong) in [
+        Message {
+            game_name: Some("other".into()),
+            ..ack.clone()
+        },
+        Message {
+            sender_id: None,
+            ..ack.clone()
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        player.on_datagram(
+            now + Duration::from_millis(i as u64 * 100),
+            addr_of(0),
+            false,
+            &encode(&wrong).unwrap(),
+        );
+        player.on_tick(now + Duration::from_millis((i as u64 + 1) * 100));
+        assert!(player.drain_out().iter().any(|out| match out {
+            Out::Unicast(to, bytes) => *to == addr_of(0) && decode(bytes).unwrap() == leave,
+            _ => false,
+        }));
+    }
+    player.on_datagram(
+        now + Duration::from_millis(200),
+        addr_of(0),
+        false,
+        &encode(&ack).unwrap(),
+    );
+    player.on_tick(now + Duration::from_millis(300));
+    assert!(player.drain_out().is_empty());
 }
 
 #[test]

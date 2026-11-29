@@ -273,7 +273,7 @@ impl Joining {
     }
 
     fn on_ack(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: &Message) -> Option<String> {
-        if let Some(p) = self.rel.on_ack(cx.now, from, msg.seq)
+        if let Some(p) = self.rel.on_ack(cx.now, from, msg)
             && matches!(p.msg.body, Body::Join { .. })
         {
             if let (Some(early), Some(given)) = (self.early_id, msg.receiver_id)

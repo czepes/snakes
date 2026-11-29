@@ -24,7 +24,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{Catalog, Entry, GameKey, Source};
-use crate::reliable::{Fault, Kind, Out, Outbox, Reliable, Seen, describe};
+use crate::reliable::{Fault, Kind, Out, Outbox, Reliable, Seen, confirms, describe};
 use crate::rules::{Rng, Snake, World};
 use crate::wire::*;
 
@@ -751,18 +751,9 @@ impl Game {
         Flow::Continue
     }
 
-    /// Входящие на MASTER: ACK отдельно, затем Join или запрос участника.
-    /// Порядок команд курса и статуса проверяется независимо.
     fn m_message(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: Message) -> Flow {
-        match &msg.body {
-            Body::Ack => {
-                if let Some(p) = self.rel.on_ack(cx.now, from, msg.seq) {
-                    return self.on_acked(cx, from, &p.msg);
-                }
-                return Flow::Continue;
-            }
-            Body::Join { .. } => return self.m_join(cx, from, msg),
-            _ => {}
+        if matches!(msg.body, Body::Join { .. }) {
+            return self.m_join(cx, from, msg);
         }
         let Some(player) = self.m_sender(cx, from, &msg) else {
             return Flow::Continue;
@@ -785,6 +776,17 @@ impl Game {
             _ => {}
         }
         Flow::Continue
+    }
+
+    fn on_ack(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: &Message) -> Flow {
+        if self.role != NodeRole::Master && self.master_addr != Some(from) {
+            return Flow::Continue;
+        }
+        let Some(pending) = self.rel.on_ack(cx.now, from, msg) else {
+            return Flow::Continue;
+        };
+        self.failover_used = false;
+        self.on_acked(cx, from, &pending.msg)
     }
 
     /// Реакция на ACK нашего сообщения (нужна при передаче управления).
@@ -958,9 +960,6 @@ impl Game {
         let peer = self.master_id();
 
         match msg.body {
-            Body::Ack => {
-                self.rel.on_ack(cx.now, from, msg.seq);
-            }
             Body::Ping => {
                 accept_request(
                     &mut self.rel,
@@ -1231,12 +1230,10 @@ impl Game {
         if msg.game_name.as_deref() != Some(self.name.as_str()) {
             return Flow::Continue;
         }
+        if matches!(msg.body, Body::Ack) {
+            return self.on_ack(cx, from, &msg);
+        }
         if self.leaving.is_some() {
-            if matches!(msg.body, Body::Ack)
-                && let Some(p) = self.rel.on_ack(cx.now, from, msg.seq)
-            {
-                return self.on_acked(cx, from, &p.msg);
-            }
             return Flow::Continue;
         }
         if self.role == NodeRole::Master {
@@ -1649,10 +1646,8 @@ impl Node {
             self.server_seen = Some(now);
         }
 
-        if matches!(msg.body, Body::Ack) {
-            self.closing
-                .retain(|c| !(c.to == from && c.msg.seq == msg.seq));
-        }
+        self.closing
+            .retain(|c| !(c.to == from && confirms(&msg, &c.msg)));
 
         match &msg.body {
             Body::Announcement(games) => {
