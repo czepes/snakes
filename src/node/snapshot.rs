@@ -1,5 +1,8 @@
 //! Проверка авторитетных снимков на границе сетевого ядра.
 
+#[cfg(test)]
+pub mod tests;
+
 use std::collections::HashSet;
 use std::net::SocketAddrV4;
 

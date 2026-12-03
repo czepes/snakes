@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 use super::*;
 
 fn snapshot() -> StateMsg {
@@ -168,7 +170,7 @@ fn accepts_torus_paths_excess_food_and_exhausted_next_id_without_normalizing_foo
     let mut s = snapshot();
     s.next_player_id = i32::MAX;
     s.foods = (0..14).map(|x| (x, 5)).collect();
-    let snapshot::Snapshot {
+    let super::Snapshot {
         world,
         players,
         next_id: next,
@@ -240,10 +242,10 @@ fn validates_configuration_and_accepts_all_legal_collection_boundaries() {
 fn sender_endpoint_is_checked_including_explicit_master_address() {
     let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9193);
     let mut s = snapshot();
-    assert!(snapshot::matches_sender(&s, from, Some(1)));
-    assert!(!snapshot::matches_sender(&s, from, Some(2)));
+    assert!(super::matches_sender(&s, from, Some(1)));
+    assert!(!super::matches_sender(&s, from, Some(2)));
     s.players[0].addr = Some(from);
-    assert!(snapshot::matches_sender(&s, from, Some(1)));
+    assert!(super::matches_sender(&s, from, Some(1)));
     s.players[1].addr = Some(from);
-    assert!(!snapshot::matches_sender(&s, from, Some(1)));
+    assert!(!super::matches_sender(&s, from, Some(1)));
 }
