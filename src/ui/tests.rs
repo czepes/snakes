@@ -335,6 +335,161 @@ fn frame_text(terminal: &Terminal<TestBackend>) -> String {
 }
 
 #[test]
+fn small_board_frame_matches_the_cells_without_blank_columns() {
+    let now = Instant::now();
+    for width in [10, 11, 12, 15] {
+        let cfg = Config {
+            width,
+            height: 10,
+            ..Config::default()
+        };
+        let mut node = Node::new(now, 42, 1);
+        node.command(
+            now,
+            Command::Host {
+                game: "test".into(),
+                player: "Игрок".into(),
+                cfg,
+            },
+        );
+        let mut ui = Ui::with_animations("Игрок".into(), false);
+        let mut terminal = minimum_terminal();
+        terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+        let text = frame_text(&terminal);
+        let rows: Vec<_> = text.lines().collect();
+        let top = rows.iter().position(|row| row.contains("10 ·")).unwrap();
+        let left = rows[top].chars().position(|c| c == '┌').unwrap();
+        let right = rows[top].chars().position(|c| c == '┐').unwrap();
+        assert_eq!(right - left - 1, width as usize * 2, "{text}");
+        for row in &rows[top + 1..top + 11] {
+            assert_eq!(row.chars().nth(left), Some('│'), "{text}");
+            assert_eq!(row.chars().nth(right), Some('│'), "{text}");
+        }
+        assert_eq!(rows[top + 11].chars().nth(left), Some('└'), "{text}");
+        assert_eq!(rows[top + 11].chars().nth(right), Some('┘'), "{text}");
+        let title = if width >= 15 {
+            format!("Поле {width}×10 · ход 1000 мс")
+        } else {
+            format!("{width}×10 · 1000 мс")
+        };
+        assert!(rows[top].contains(&title), "{text}");
+        assert_eq!(rows[top].contains("Поле"), width >= 15, "{text}");
+        assert_eq!(rows[top].contains("ход"), width >= 15, "{text}");
+    }
+}
+
+#[test]
+fn board_cells_keep_symbols_and_colors_at_both_cell_widths() {
+    use crate::rules::{Snake, World};
+
+    let now = Instant::now();
+    let mut node = Node::new(now, 42, 1);
+    host(&mut node, now);
+    let mut view = node.game_view().unwrap();
+    view.cfg = Config {
+        width: 10,
+        height: 10,
+        ..Config::default()
+    };
+    let mut world = World::new(view.cfg);
+    world.snakes.push(Snake {
+        owner: view.my_id,
+        cells: [(2, 2), (1, 2)].into(),
+        dir: Dir::Down,
+    });
+    world.foods.push((3, 2));
+    view.world = &world;
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    ui.player_colors.update(view.players);
+    for (cw, head, body, direction) in [(1, "●", "█", "."), (2, "•", " ", ".")] {
+        let mut terminal = Terminal::new(TestBackend::new(10 * cw + 2, 12)).unwrap();
+        for show_direction in [false, true] {
+            ui.show_direction = show_direction;
+            terminal
+                .draw(|f| ui.draw_board(f, &view, f.area(), now))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let head_cell = &buffer[(1 + 2 * cw, 3)];
+            assert_eq!(
+                head_cell.symbol(),
+                if show_direction { direction } else { head }
+            );
+            assert_eq!(head_cell.bg, PALETTE[0]);
+            let body_cell = &buffer[(1 + cw, 3)];
+            assert_eq!(body_cell.symbol(), body);
+            assert_eq!(
+                if cw == 2 { body_cell.bg } else { body_cell.fg },
+                PALETTE[0]
+            );
+            let food = &buffer[(1 + 3 * cw, 3)];
+            assert_eq!(food.symbol(), "●");
+            assert_eq!(food.fg, Color::Red);
+            let empty = &buffer[(1 + 4 * cw, 3)];
+            assert_eq!(empty.symbol(), "·");
+            assert_eq!(empty.fg, Color::DarkGray);
+            if cw == 2 {
+                assert_eq!(
+                    buffer[(2 + 2 * cw, 3)].symbol(),
+                    if show_direction { "." } else { "•" }
+                );
+                assert_eq!(buffer[(2 + 3 * cw, 3)].symbol(), " ");
+                assert_eq!(buffer[(2 + 4 * cw, 3)].symbol(), " ");
+            }
+        }
+    }
+}
+
+#[test]
+fn board_title_keeps_labels_exactly_when_they_fit() {
+    let now = Instant::now();
+    let mut node = Node::new(now, 42, 1);
+    host(&mut node, now);
+    let mut view = node.game_view().unwrap();
+    view.cfg = Config {
+        width: 10,
+        height: 10,
+        ..Config::default()
+    };
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    let title = " Поле 10×10 · ход 1000 мс ";
+    let full_width = Line::from(title).width() as u16 + 2;
+    for (width, expected) in [
+        (full_width - 1, " 10×10 · 1000 мс "),
+        (full_width, title),
+        (full_width + 1, title),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        terminal
+            .draw(|f| ui.draw_board(f, &view, f.area(), now))
+            .unwrap();
+        let text = frame_text(&terminal);
+        let top = text.lines().next().unwrap();
+        assert!(top.contains(expected), "{text}");
+        assert!(top.ends_with('┐'), "{text}");
+        assert_eq!(top.contains("Поле"), width >= full_width, "{text}");
+    }
+}
+
+#[test]
+fn board_title_preserves_viewport_in_full_and_compact_forms() {
+    let now = Instant::now();
+    let mut node = Node::new(now, 42, 1);
+    host(&mut node, now);
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    for (width, expected) in [
+        (60, " Поле 40×30 · ход 1000 мс · окно 40×10 "),
+        (34, " 40×30 · 1000 мс · окно 32×10 "),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        terminal
+            .draw(|f| ui.draw_board(f, &node.game_view().unwrap(), f.area(), now))
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.lines().next().unwrap().contains(expected), "{text}");
+    }
+}
+
+#[test]
 fn lobby_sized_window_keeps_game_visible_when_status_and_participants_change() {
     use crate::wire::{Message, PlayerType, encode};
 

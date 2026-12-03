@@ -836,7 +836,7 @@ impl Ui {
         const SIDE_W: u16 = 40;
         let board_col = rows[1].width.saturating_sub(SIDE_W);
         let (cw, vw, vh) = board_dims(&v.cfg, board_col as usize, rows[1].height as usize);
-        let board_w = ((vw * cw + 2) as u16).max(24);
+        let board_w = (vw * cw + 2) as u16;
 
         let body = Layout::new(
             Direction::Horizontal,
@@ -887,42 +887,16 @@ impl Ui {
             let mut spans: Vec<Span> = Vec::with_capacity(vw);
             for x in ox..ox + vw {
                 let cell = (x as i32, y as i32);
-                let span = if let Some(&(color, head)) = occ.get(&cell) {
-                    match (head, cw) {
-                        (Some(dir), _) if self.show_direction => Span::styled(
-                            head_symbol(dir, cw),
-                            Style::new().bg(color).fg(Color::Black),
-                        ),
-                        (Some(_), 2) => Span::styled(
-                            "••",
-                            Style::new()
-                                .bg(color)
-                                .fg(Color::Black)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        (Some(_), _) => Span::styled("●", Style::new().bg(color).fg(Color::Black)),
-                        (None, 2) => Span::styled("  ", Style::new().bg(color)),
-                        (None, _) => Span::styled("█", Style::new().fg(color)),
-                    }
-                } else if foods.contains(&cell) {
-                    Span::styled(
-                        if cw == 2 { "● " } else { "●" },
-                        Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    Span::styled(
-                        if cw == 2 { "· " } else { "·" },
-                        Style::new().fg(Color::DarkGray),
-                    )
-                };
-                spans.push(span);
+                spans.push(board_cell(
+                    occ.get(&cell),
+                    foods.contains(&cell),
+                    cw,
+                    self.show_direction,
+                ));
             }
             lines.push(Line::from(spans));
         }
-        let mut title = format!(" Поле {w}×{h} · ход {} мс ", v.cfg.state_delay_ms);
-        if vw < w || vh < h {
-            title.push_str(&format!("· окно {vw}×{vh} "));
-        }
+        let title = board_title(&v.cfg, (vw, vh), area.width.saturating_sub(2));
         f.render_widget(
             Paragraph::new(lines).block(Block::bordered().title(title)),
             area,
@@ -1050,6 +1024,65 @@ fn head_symbol(dir: Dir, cell_width: usize) -> &'static str {
         (Dir::Up, _) => "˙",
         (Dir::Down, _) => ".",
         (Dir::Left, _) | (Dir::Right, _) => ":",
+    }
+}
+
+fn board_cell(
+    occupant: Option<&(Color, Option<Dir>)>,
+    food: bool,
+    cw: usize,
+    show_direction: bool,
+) -> Span<'static> {
+    if let Some(&(color, head)) = occupant {
+        match (head, cw) {
+            (Some(dir), _) if show_direction => Span::styled(
+                head_symbol(dir, cw),
+                Style::new().bg(color).fg(Color::Black),
+            ),
+            (Some(_), 2) => Span::styled(
+                "••",
+                Style::new()
+                    .bg(color)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            (Some(_), _) => Span::styled("●", Style::new().bg(color).fg(Color::Black)),
+            (None, 2) => Span::styled("  ", Style::new().bg(color)),
+            (None, _) => Span::styled("█", Style::new().fg(color)),
+        }
+    } else {
+        let (food_symbol, empty_symbol) = if cw == 2 {
+            ("● ", "· ")
+        } else {
+            ("●", "·")
+        };
+        let (symbol, style) = if food {
+            (
+                food_symbol,
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (empty_symbol, Style::new().fg(Color::DarkGray))
+        };
+        Span::styled(symbol, style)
+    }
+}
+
+fn board_title(cfg: &Config, (vw, vh): (usize, usize), width: u16) -> Line<'static> {
+    let (w, h) = (cfg.width, cfg.height);
+    let window = if vw < w as usize || vh < h as usize {
+        format!("· окно {vw}×{vh} ")
+    } else {
+        String::new()
+    };
+    let title = Line::from(format!(
+        " Поле {w}×{h} · ход {} мс {window}",
+        cfg.state_delay_ms
+    ));
+    if title.width() <= usize::from(width) {
+        title
+    } else {
+        Line::from(format!(" {w}×{h} · {} мс {window}", cfg.state_delay_ms))
     }
 }
 
