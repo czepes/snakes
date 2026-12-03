@@ -38,8 +38,8 @@ pub struct Datagram {
 /// Отсутствие multicast-сокета не мешает работать с сервером через unicast.
 pub struct Net {
     unicast: UdpSocket,
-    mcast: Option<UdpSocket>,
-    multicast: bool,
+    multicast: Option<UdpSocket>,
+    multicast_on: bool,
     ifaces: Vec<Ipv4Addr>,
     joined: HashSet<Ipv4Addr>,
     last_refresh: Instant,
@@ -47,7 +47,7 @@ pub struct Net {
 
 impl Net {
     /// `port` — порт игрового сокета (`None` — выбирает ОС), `multicast` — использовать ли multicast.
-    pub fn open(port: Option<u16>, multicast: bool, now: Instant) -> io::Result<Net> {
+    pub fn open(port: Option<u16>, multicast_on: bool, now: Instant) -> io::Result<Net> {
         let unicast = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         unicast.bind(
             &SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port.unwrap_or(0))).into(),
@@ -57,15 +57,15 @@ impl Net {
         unicast.set_multicast_ttl_v4(1)?;
         let unicast: UdpSocket = unicast.into();
 
-        let mcast = if multicast {
+        let multicast = if multicast_on {
             open_multicast().ok()
         } else {
             None
         };
         let mut net = Net {
             unicast,
-            mcast,
             multicast,
+            multicast_on,
             ifaces: Vec::new(),
             joined: HashSet::new(),
             last_refresh: now,
@@ -84,7 +84,7 @@ impl Net {
 
     /// Принимается ли multicast хотя бы на одном интерфейсе.
     pub fn lan_available(&self) -> bool {
-        self.mcast.is_some() && !self.joined.is_empty()
+        self.multicast.is_some() && !self.joined.is_empty()
     }
 
     /// Пытается вступить в группу на каждом найденном IPv4-интерфейсе.
@@ -102,7 +102,7 @@ impl Net {
             .unwrap_or_default();
         ips.sort_unstable();
         ips.dedup();
-        if let Some(m) = &self.mcast {
+        if let Some(m) = &self.multicast {
             for ip in &ips {
                 if !self.joined.contains(ip) && m.join_multicast_v4(&MULTICAST_GROUP, ip).is_ok() {
                     self.joined.insert(*ip);
@@ -129,7 +129,7 @@ impl Net {
     pub fn recv(&mut self, mut f: impl FnMut(Datagram)) {
         let mut buf = [0u8; 2048];
         drain(&self.unicast, &mut buf, false, &mut f);
-        if let Some(m) = &self.mcast {
+        if let Some(m) = &self.multicast {
             drain(m, &mut buf, true, &mut f);
         }
     }
@@ -141,7 +141,7 @@ impl Net {
             Out::Unicast(to, bytes) => {
                 let _ = self.unicast.send_to(bytes, SocketAddr::V4(*to));
             }
-            Out::Multicast(bytes) if self.multicast => {
+            Out::Multicast(bytes) if self.multicast_on => {
                 let dest = SocketAddr::V4(SocketAddrV4::new(MULTICAST_GROUP, MULTICAST_PORT));
                 let sock = SockRef::from(&self.unicast);
                 for ip in &self.ifaces {

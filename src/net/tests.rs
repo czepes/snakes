@@ -29,8 +29,11 @@ fn disabled_multicast_sends_only_unicast_even_with_available_interfaces() {
         panic!("не получен пакет тестового endpoint");
     };
     assert_eq!(receive(), [2], "multicast не должен отправляться");
-    net.multicast = true;
-    assert!(net.mcast.is_none(), "приёмный сокет не нужен для отправки");
+    net.multicast_on = true;
+    assert!(
+        net.multicast.is_none(),
+        "приёмный сокет не нужен для отправки"
+    );
     net.send(&Out::Multicast(vec![3]));
     assert_eq!(receive(), [3]);
 }

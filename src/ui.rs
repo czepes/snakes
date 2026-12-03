@@ -485,10 +485,6 @@ impl Ui {
             Line::from(format!("Нужно:   {min_w} × {min_h}")),
             Line::from(""),
             Line::from(Span::styled(
-                "для всех экранов приложения",
-                Style::new().fg(Color::DarkGray),
-            )),
-            Line::from(Span::styled(
                 "Увеличьте окно терминала",
                 Style::new().fg(Color::DarkGray),
             )),
