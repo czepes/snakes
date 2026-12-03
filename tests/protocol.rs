@@ -1,9 +1,112 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use snakes::wire::{
-    Body, Dir, MAX_DATAGRAM, Message, NodeRole, PlayerInfo, PlayerStatus, PlayerType, StateMsg,
-    WireSnake, decode, encode,
+    Announcement, Body, Config, Dir, MAX_DATAGRAM, Message, NodeRole, PlayerInfo, PlayerStatus,
+    PlayerType, StateMsg, WireSnake, decode, encode,
 };
+
+#[test]
+fn discovery_constructors_omit_session_addressing() {
+    let discover = Message::discover(17);
+    assert_eq!(discover.seq, 17);
+    assert_eq!(discover.sender_id, None);
+    assert_eq!(discover.receiver_id, None);
+    assert_eq!(discover.game_name, None);
+    assert_eq!(discover.body, Body::Discover);
+    assert_eq!(decode(&encode(&discover).unwrap()).unwrap(), discover);
+
+    let games = vec![Announcement {
+        players: vec![],
+        config: Config::default(),
+        can_join: true,
+        game_name: "game".into(),
+    }];
+    let announcement = Message::announcement(23, games.clone());
+    assert_eq!(announcement.seq, 23);
+    assert_eq!(announcement.sender_id, None);
+    assert_eq!(announcement.receiver_id, None);
+    assert_eq!(announcement.game_name, None);
+    assert_eq!(announcement.body, Body::Announcement(games));
+    assert_eq!(
+        decode(&encode(&announcement).unwrap()).unwrap(),
+        announcement
+    );
+}
+
+#[test]
+fn join_constructor_uses_one_game_name_and_preserves_player_choices() {
+    for ptype in [PlayerType::Human, PlayerType::Robot] {
+        for status in [PlayerStatus::Playing, PlayerStatus::Viewing] {
+            let join = Message::join("game", "player", ptype, status);
+            assert_eq!(join.seq, 0);
+            assert_eq!(join.sender_id, None);
+            assert_eq!(join.receiver_id, None);
+            assert_eq!(join.game_name.as_deref(), Some("game"));
+            assert_eq!(
+                join.body,
+                Body::Join {
+                    ptype,
+                    player_name: "player".into(),
+                    game_name: "game".into(),
+                    status,
+                }
+            );
+            assert_eq!(decode(&encode(&join).unwrap()).unwrap(), join);
+        }
+    }
+}
+
+#[test]
+fn request_constructor_preserves_payload_and_session_addressing() {
+    let bodies = [
+        Body::Ping,
+        Body::Steer(Dir::Left),
+        Body::State(StateMsg {
+            order: 5,
+            snakes: vec![],
+            foods: vec![(1, 2)],
+            players: vec![],
+            next_player_id: 3,
+        }),
+        Body::Error {
+            text: "denied".into(),
+            request_seq: 41,
+        },
+        Body::RoleChange {
+            sender: Some(NodeRole::Normal),
+            receiver: Some(NodeRole::Master),
+            order: 7,
+        },
+        Body::StatusChange(PlayerStatus::Viewing),
+        Body::Leave,
+    ];
+    for body in bodies {
+        for (sender, receiver) in [(Some(3), Some(9)), (Some(3), None), (None, Some(9))] {
+            let request = Message::request("game", sender, receiver, body.clone());
+            assert_eq!(request.seq, 0);
+            assert_eq!(request.sender_id, sender);
+            assert_eq!(request.receiver_id, receiver);
+            assert_eq!(request.game_name.as_deref(), Some("game"));
+            assert_eq!(request.body, body);
+            assert_eq!(decode(&encode(&request).unwrap()).unwrap(), request);
+        }
+    }
+}
+
+#[test]
+fn ack_constructor_preserves_request_sequence_and_explicit_reply_ids() {
+    for seq in [0, 37, i64::MAX] {
+        for (sender, receiver) in [(Some(9), Some(3)), (None, Some(3)), (Some(9), None)] {
+            let ack = Message::ack(seq, "game", sender, receiver);
+            assert_eq!(ack.seq, seq);
+            assert_eq!(ack.sender_id, sender);
+            assert_eq!(ack.receiver_id, receiver);
+            assert_eq!(ack.game_name.as_deref(), Some("game"));
+            assert_eq!(ack.body, Body::Ack);
+            assert_eq!(decode(&encode(&ack).unwrap()).unwrap(), ack);
+        }
+    }
+}
 
 #[test]
 fn udp_transport_preserves_source_endpoint_and_discards_oversized_packets() {

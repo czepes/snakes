@@ -345,13 +345,7 @@ impl Link {
         my_id: Option<i32>,
     ) {
         if self.ping && self.pending.is_empty() && now.duration_since(self.last_tx) >= PING_AFTER {
-            let msg = Message {
-                seq: 0,
-                sender_id: my_id,
-                receiver_id: self.peer_id,
-                game_name: Some(game.to_owned()),
-                body: Body::Ping,
-            };
+            let msg = Message::request(game, my_id, self.peer_id, Body::Ping);
             self.schedule(ob, now, addr, Kind::Ping, msg);
         }
     }
@@ -541,13 +535,7 @@ impl Reliable {
         (sender_id, receiver_id): (Option<i32>, Option<i32>),
         game: &str,
     ) -> Message {
-        let ack = Message {
-            seq: req_seq,
-            sender_id,
-            receiver_id,
-            game_name: Some(game.to_owned()),
-            body: Body::Ack,
-        };
+        let ack = Message::ack(req_seq, game, sender_id, receiver_id);
         ob.unicast(to, &ack);
         self.mark_sent(to, now);
         ack

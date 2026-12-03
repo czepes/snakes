@@ -11,7 +11,7 @@ use crate::wire::{
 
 use super::{
     Ctx, DISCOVER_PERIOD, Game, JOIN_DEADLINE, JOIN_DISCOVER_PERIOD, JoiningView, MasterState,
-    accept_request, mk, validate_state,
+    accept_request, validate_state,
 };
 
 /// Независимо собирает подтверждение регистрации, конфиг и самый новый State.
@@ -57,18 +57,7 @@ impl Joining {
         cfg: Option<Config>,
     ) -> Option<Joining> {
         let mut rel = Reliable::new();
-        let join = mk(
-            0,
-            None,
-            None,
-            Some(&key.name),
-            Body::Join {
-                ptype: PlayerType::Human,
-                player_name: player.clone(),
-                game_name: key.name.clone(),
-                status,
-            },
-        );
+        let join = Message::join(&key.name, &player, PlayerType::Human, status);
         let sent = rel.send_request(cx.ob, cx.now, key.addr, Kind::Control, join)?;
         Some(Joining {
             key,
@@ -180,8 +169,7 @@ impl Joining {
                 .is_none_or(|last| cx.now.duration_since(last) >= DISCOVER_PERIOD)
             && let Some(seq) = cx.ob.seq()
         {
-            cx.ob
-                .unicast(server, &mk(seq, None, None, None, Body::Discover));
+            cx.ob.unicast(server, &Message::discover(seq));
             self.last_search_discover = Some(cx.now);
         }
     }
@@ -439,7 +427,7 @@ impl Joining {
             && cx.now.duration_since(self.last_discover) >= JOIN_DISCOVER_PERIOD
             && let Some(seq) = cx.ob.seq()
         {
-            let m = mk(seq, None, None, None, Body::Discover);
+            let m = Message::discover(seq);
             cx.ob.unicast(self.key.addr, &m);
             self.last_discover = cx.now;
         }

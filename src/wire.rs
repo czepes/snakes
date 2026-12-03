@@ -221,9 +221,67 @@ pub enum EncodeError {
     Prost(&'static str),
 }
 
-// ──────────────────────────────── Кодирование ────────────────────────────────
+// ──────────────────────── Создание и кодирование ────────────────────────────
 
 impl Message {
+    fn new(
+        seq: i64,
+        sender_id: Option<i32>,
+        receiver_id: Option<i32>,
+        game: Option<&str>,
+        body: Body,
+    ) -> Self {
+        Self {
+            seq,
+            sender_id,
+            receiver_id,
+            game_name: game.map(str::to_owned),
+            body,
+        }
+    }
+
+    pub fn discover(seq: i64) -> Self {
+        Self::new(seq, None, None, None, Body::Discover)
+    }
+
+    pub fn announcement(seq: i64, games: Vec<Announcement>) -> Self {
+        Self::new(seq, None, None, None, Body::Announcement(games))
+    }
+
+    pub fn join(game: &str, player: &str, ptype: PlayerType, status: PlayerStatus) -> Self {
+        Self::request(
+            game,
+            None,
+            None,
+            Body::Join {
+                ptype,
+                player_name: player.to_owned(),
+                game_name: game.to_owned(),
+                status,
+            },
+        )
+    }
+
+    /// Номер запроса назначает слой доставки перед отправкой или постановкой в очередь.
+    pub fn request(
+        game: &str,
+        sender_id: Option<i32>,
+        receiver_id: Option<i32>,
+        body: Body,
+    ) -> Self {
+        Self::new(0, sender_id, receiver_id, Some(game), body)
+    }
+
+    /// ACK использует номер подтверждаемого запроса, не расходуя исходящий счётчик.
+    pub fn ack(
+        request_seq: i64,
+        game: &str,
+        sender_id: Option<i32>,
+        receiver_id: Option<i32>,
+    ) -> Self {
+        Self::new(request_seq, sender_id, receiver_id, Some(game), Body::Ack)
+    }
+
     pub fn to_proto(&self) -> proto::GameMessage {
         use proto::game_message as gm;
 

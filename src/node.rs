@@ -231,22 +231,6 @@ struct Game {
     leaving: Option<Leaving>,
 }
 
-fn mk(
-    seq: i64,
-    sender: Option<i32>,
-    receiver: Option<i32>,
-    game: Option<&str>,
-    body: Body,
-) -> Message {
-    Message {
-        seq,
-        sender_id: sender,
-        receiver_id: receiver,
-        game_name: game.map(str::to_owned),
-        body,
-    }
-}
-
 /// Принимает входящий запрос с подтверждением: проверяет окно дедупликации,
 /// повторяет сохранённый ответ на дубликат и отправляет ACK на новый запрос.
 /// Возвращает `true`, если запрос нужно обработать. Вызывающий уже должен
@@ -320,10 +304,6 @@ impl Game {
         self.world.cfg
     }
 
-    fn msg(&self, receiver: Option<i32>, body: Body) -> Message {
-        mk(0, Some(self.my_id), receiver, Some(&self.name), body)
-    }
-
     fn master_id(&self) -> Option<i32> {
         self.rel.links.get(&self.master_addr?)?.peer_id
     }
@@ -391,7 +371,12 @@ impl Game {
             .filter_map(|p| p.addr.map(|a| (a, p.id)))
             .collect();
         for (addr, id) in targets {
-            let m = self.msg(Some(id), Body::State(state.clone()));
+            let m = Message::request(
+                &self.name,
+                Some(self.my_id),
+                Some(id),
+                Body::State(state.clone()),
+            );
             self.rel.send_request(cx.ob, cx.now, addr, Kind::State, m);
         }
         if let Some(id) = self.m.deputy_notice.take()
@@ -401,7 +386,9 @@ impl Game {
                 .find(|p| p.id == id)
                 .and_then(|p| p.addr)
         {
-            let m = self.msg(
+            let m = Message::request(
+                &self.name,
+                Some(self.my_id),
                 Some(id),
                 Body::RoleChange {
                     sender: None,
@@ -498,7 +485,9 @@ impl Game {
         request: &Message,
         text: &str,
     ) -> bool {
-        let m = self.msg(
+        let m = Message::request(
+            &self.name,
+            Some(self.my_id),
             receiver,
             Body::Error {
                 text: truncate_bytes(text, MAX_ERROR_TEXT),
@@ -645,7 +634,12 @@ impl Game {
                 if changed {
                     return self.after_change(cx);
                 }
-                let state = self.msg(Some(id), Body::State(self.build_state()));
+                let state = Message::request(
+                    &self.name,
+                    Some(self.my_id),
+                    Some(id),
+                    Body::State(self.build_state()),
+                );
                 self.rel
                     .send_request(cx.ob, cx.now, from, Kind::State, state);
             }
@@ -712,7 +706,9 @@ impl Game {
                 let Some(order) = self.order.checked_add(1) else {
                     return Flow::exhausted_order();
                 };
-                let m = self.msg(
+                let m = Message::request(
+                    &self.name,
+                    Some(self.my_id),
                     self.players
                         .iter()
                         .find(|p| p.addr == Some(from))
@@ -799,13 +795,7 @@ impl Game {
         if cx.now >= self.m.next_announce
             && let Some(seq) = cx.ob.seq()
         {
-            let m = mk(
-                seq,
-                None,
-                None,
-                None,
-                Body::Announcement(vec![self.announcement()]),
-            );
+            let m = Message::announcement(seq, vec![self.announcement()]);
             cx.ob.multicast(&m);
             self.m.next_announce = cx.now + ANNOUNCE_PERIOD;
         }
@@ -1036,7 +1026,9 @@ impl Game {
             .filter_map(|p| p.addr.map(|a| (a, p.id)))
             .collect();
         for (addr, id) in targets {
-            let m = self.msg(
+            let m = Message::request(
+                &self.name,
+                Some(self.my_id),
                 Some(id),
                 Body::RoleChange {
                     sender: Some(NodeRole::Master),
@@ -1061,8 +1053,9 @@ impl Game {
             if let Some(to) = self.master_addr
                 && let Some(seq) = cx.ob.seq()
             {
-                let msg = self.msg(self.master_id(), Body::Leave);
-                let msg = Message { seq, ..msg };
+                let mut msg =
+                    Message::request(&self.name, Some(self.my_id), self.master_id(), Body::Leave);
+                msg.seq = seq;
                 cx.ob.unicast(to, &msg);
                 closing.push(Closing {
                     to,
@@ -1089,7 +1082,7 @@ impl Game {
         // Здесь State — Control: его нельзя вытеснить обычной рассылкой снимков,
         // ведь именно ACK на этот seq разрешает перейти к RoleChange.
         let state = self.build_state();
-        let m = self.msg(Some(id), Body::State(state));
+        let m = Message::request(&self.name, Some(self.my_id), Some(id), Body::State(state));
         if let Some(sent) = self.rel.send_request(cx.ob, cx.now, addr, Kind::Control, m) {
             self.leaving = Some(Leaving {
                 stage: HandoverStage::State(sent.seq),
@@ -1150,7 +1143,12 @@ impl Game {
                 self.m.steers.insert(self.my_id, (0, dir));
             }
         } else if let Some(to) = self.master_addr {
-            let m = self.msg(self.master_id(), Body::Steer(dir));
+            let m = Message::request(
+                &self.name,
+                Some(self.my_id),
+                self.master_id(),
+                Body::Steer(dir),
+            );
             self.rel.send_request(cx.ob, cx.now, to, Kind::Steer, m);
         }
     }
@@ -1167,7 +1165,12 @@ impl Game {
                 Err(why) => cx.ev.push(Event::Failure(why.to_owned())),
             }
         } else if let Some(to) = self.master_addr {
-            let m = self.msg(self.master_id(), Body::StatusChange(target));
+            let m = Message::request(
+                &self.name,
+                Some(self.my_id),
+                self.master_id(),
+                Body::StatusChange(target),
+            );
             if self
                 .rel
                 .send_request(cx.ob, cx.now, to, Kind::Control, m)
@@ -1263,13 +1266,7 @@ impl Phase {
             && game.leaving.is_none()
             && let Some(seq) = cx.ob.seq()
         {
-            let msg = mk(
-                seq,
-                None,
-                None,
-                None,
-                Body::Announcement(vec![game.announcement()]),
-            );
+            let msg = Message::announcement(seq, vec![game.announcement()]);
             cx.ob.unicast(server, &msg);
             cx.notice("Приглашение отправлено серверу курса");
         }
@@ -1554,13 +1551,7 @@ impl Node {
                     && g.leaving.is_none()
                     && let Some(seq) = self.ob.seq()
                 {
-                    let m = mk(
-                        seq,
-                        None,
-                        None,
-                        None,
-                        Body::Announcement(vec![g.announcement()]),
-                    );
+                    let m = Message::announcement(seq, vec![g.announcement()]);
                     self.ob.unicast(from, &m);
                 }
                 self.after_call();
@@ -1678,7 +1669,7 @@ impl Node {
                     && !cx.ob.exhausted()
                     && let Some(seq) = cx.ob.seq() =>
             {
-                let m = mk(seq, None, None, None, Body::Discover);
+                let m = Message::discover(seq);
                 cx.ob.unicast(srv, &m);
                 *last_discover = Some(now);
             }
@@ -1773,18 +1764,10 @@ mod tests {
     }
 
     fn join_viewer(node: &mut Node, now: Instant, addr: SocketAddrV4) {
-        let join = mk(
-            1,
-            None,
-            None,
-            Some("g"),
-            Body::Join {
-                ptype: PlayerType::Human,
-                player_name: "deputy".into(),
-                game_name: "g".into(),
-                status: PlayerStatus::Viewing,
-            },
-        );
+        let join = Message {
+            seq: 1,
+            ..Message::join("g", "deputy", PlayerType::Human, PlayerStatus::Viewing)
+        };
         node.on_datagram(now, addr, false, &encode(&join).unwrap());
         node.drain_out();
         node.drain_events();
@@ -1795,18 +1778,11 @@ mod tests {
         let now = Instant::now();
         let mut node = host_at_order(now, 0);
         let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
-        let mut join = mk(
-            5000,
-            None,
-            None,
-            Some("g"),
-            Body::Join {
-                ptype: PlayerType::Human,
-                player_name: "client".into(),
-                game_name: "other".into(),
-                status: PlayerStatus::Viewing,
-            },
-        );
+        let mut join = Message {
+            seq: 5000,
+            game_name: Some("g".into()),
+            ..Message::join("other", "client", PlayerType::Human, PlayerStatus::Viewing)
+        };
         node.on_datagram(now, peer, false, &encode(&join).unwrap());
         assert_eq!(node.game_view().unwrap().players.len(), 1);
         assert!(node.drain_out().is_empty());
@@ -1835,17 +1811,19 @@ mod tests {
         let now = Instant::now();
         let mut node = deputy_at_order(now, 10);
         let master = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
-        let handover = mk(
-            50,
-            Some(2),
-            Some(1),
-            Some("g"),
-            Body::RoleChange {
-                sender: Some(NodeRole::Normal),
-                receiver: Some(NodeRole::Master),
-                order: 9,
-            },
-        );
+        let handover = Message {
+            seq: 50,
+            ..Message::request(
+                "g",
+                Some(2),
+                Some(1),
+                Body::RoleChange {
+                    sender: Some(NodeRole::Normal),
+                    receiver: Some(NodeRole::Master),
+                    order: 9,
+                },
+            )
+        };
         node.on_datagram(now, master, false, &encode(&handover).unwrap());
         let view = node.game_view().unwrap();
         assert_eq!(view.role, NodeRole::Deputy);
@@ -1866,17 +1844,19 @@ mod tests {
         let master = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
         for order in [10, 11, 20] {
             let mut node = deputy_at_order(now, 10);
-            let handover = mk(
-                50,
-                Some(2),
-                Some(1),
-                Some("g"),
-                Body::RoleChange {
-                    sender: Some(NodeRole::Normal),
-                    receiver: Some(NodeRole::Master),
-                    order,
-                },
-            );
+            let handover = Message {
+                seq: 50,
+                ..Message::request(
+                    "g",
+                    Some(2),
+                    Some(1),
+                    Body::RoleChange {
+                        sender: Some(NodeRole::Normal),
+                        receiver: Some(NodeRole::Master),
+                        order,
+                    },
+                )
+            };
             node.on_datagram(now, master, false, &encode(&handover).unwrap());
             let view = node.game_view().unwrap();
             assert_eq!(view.role, NodeRole::Master);
@@ -1892,18 +1872,10 @@ mod tests {
         let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
         for round in 0..80 {
             let base = round * 4 + 1;
-            let join = mk(
-                base,
-                None,
-                None,
-                Some("g"),
-                Body::Join {
-                    ptype: PlayerType::Human,
-                    player_name: "viewer".into(),
-                    game_name: "g".into(),
-                    status: PlayerStatus::Viewing,
-                },
-            );
+            let join = Message {
+                seq: base,
+                ..Message::join("g", "viewer", PlayerType::Human, PlayerStatus::Viewing)
+            };
             node.on_datagram(now, peer, false, &encode(&join).unwrap());
             let id = node.game_view().unwrap().players[1].id;
             for (offset, body) in [
@@ -1911,7 +1883,10 @@ mod tests {
                 (2, Body::StatusChange(PlayerStatus::Viewing)),
                 (3, Body::Leave),
             ] {
-                let msg = mk(base + offset, Some(id), Some(1), Some("g"), body);
+                let msg = Message {
+                    seq: base + offset,
+                    ..Message::request("g", Some(id), Some(1), body)
+                };
                 node.on_datagram(now, peer, false, &encode(&msg).unwrap());
             }
             let Phase::InGame(game) = &node.phase else {
@@ -1920,7 +1895,10 @@ mod tests {
             assert!(game.m.steer_seq.is_empty());
             assert!(game.m.status_seq.is_empty());
             node.drain_out();
-            let leave = mk(base + 3, Some(id), Some(1), Some("g"), Body::Leave);
+            let leave = Message {
+                seq: base + 3,
+                ..Message::request("g", Some(id), Some(1), Body::Leave)
+            };
             node.on_datagram(now, peer, false, &encode(&leave).unwrap());
             assert_eq!(
                 node.drain_out().len(),
@@ -2077,26 +2055,17 @@ mod tests {
         let now = Instant::now();
         let mut node = host_at_order(now, 0);
         let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
-        let join = mk(
-            0,
-            None,
-            None,
-            Some("g"),
-            Body::Join {
-                ptype: PlayerType::Human,
-                player_name: "viewer".into(),
-                game_name: "g".into(),
-                status: PlayerStatus::Viewing,
-            },
-        );
+        let join = Message::join("g", "viewer", PlayerType::Human, PlayerStatus::Viewing);
         node.on_datagram(now, peer, false, &encode(&join).unwrap());
-        let change = mk(
-            1,
-            Some(2),
-            Some(1),
-            Some("g"),
-            Body::StatusChange(PlayerStatus::Playing),
-        );
+        let change = Message {
+            seq: 1,
+            ..Message::request(
+                "g",
+                Some(2),
+                Some(1),
+                Body::StatusChange(PlayerStatus::Playing),
+            )
+        };
         node.on_datagram(now, peer, false, &encode(&change).unwrap());
         assert_eq!(
             node.game_view()
@@ -2115,18 +2084,7 @@ mod tests {
         let now = Instant::now();
         let mut node = host_at_order(now, 0);
         let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
-        let join = mk(
-            0,
-            None,
-            None,
-            Some("g"),
-            Body::Join {
-                ptype: PlayerType::Human,
-                player_name: "player".into(),
-                game_name: "g".into(),
-                status: PlayerStatus::Playing,
-            },
-        );
+        let join = Message::join("g", "player", PlayerType::Human, PlayerStatus::Playing);
         node.on_datagram(now, peer, false, &encode(&join).unwrap());
         let world = node.debug_world_mut().unwrap();
         for snake in &mut world.snakes {
@@ -2135,9 +2093,15 @@ mod tests {
             snake.dir = Dir::Right;
         }
         world.foods.clear();
-        let steer = mk(1, Some(2), Some(1), Some("g"), Body::Steer(Dir::Up));
+        let steer = Message {
+            seq: 1,
+            ..Message::request("g", Some(2), Some(1), Body::Steer(Dir::Up))
+        };
         node.on_datagram(now, peer, false, &encode(&steer).unwrap());
-        let ping = mk(2, Some(2), Some(1), Some("g"), Body::Ping);
+        let ping = Message {
+            seq: 2,
+            ..Message::request("g", Some(2), Some(1), Body::Ping)
+        };
         node.on_datagram(
             now + Duration::from_millis(500),
             peer,
@@ -2163,13 +2127,15 @@ mod tests {
             (22, None, Some(1)),
             (23, Some(2), None),
         ] {
-            let request = mk(
+            let request = Message {
                 seq,
-                sender,
-                receiver,
-                Some("g"),
-                Body::StatusChange(PlayerStatus::Playing),
-            );
+                ..Message::request(
+                    "g",
+                    sender,
+                    receiver,
+                    Body::StatusChange(PlayerStatus::Playing),
+                )
+            };
             node.on_datagram(now, peer, false, &encode(&request).unwrap());
         }
         assert!(node.drain_out().is_empty());
@@ -2183,13 +2149,15 @@ mod tests {
                 .status,
             PlayerStatus::Viewing
         );
-        let valid = mk(
-            20,
-            Some(2),
-            Some(1),
-            Some("g"),
-            Body::StatusChange(PlayerStatus::Playing),
-        );
+        let valid = Message {
+            seq: 20,
+            ..Message::request(
+                "g",
+                Some(2),
+                Some(1),
+                Body::StatusChange(PlayerStatus::Playing),
+            )
+        };
         node.on_datagram(now, peer, false, &encode(&valid).unwrap());
         assert_eq!(
             node.game_view()
@@ -2215,7 +2183,10 @@ mod tests {
         let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
         join_viewer(&mut node, now, peer);
         let send = |node: &mut Node, when, seq, body| {
-            let message = mk(seq, Some(2), Some(1), Some("g"), body);
+            let message = Message {
+                seq,
+                ..Message::request("g", Some(2), Some(1), body)
+            };
             node.on_datagram(when, peer, false, &encode(&message).unwrap());
         };
         send(
@@ -2295,13 +2266,15 @@ mod tests {
         let viewer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
         join_viewer(&mut node, now, viewer);
         let order = node.game_view().unwrap().order;
-        let request = mk(
-            2,
-            Some(2),
-            Some(1),
-            Some("g"),
-            Body::StatusChange(PlayerStatus::Viewing),
-        );
+        let request = Message {
+            seq: 2,
+            ..Message::request(
+                "g",
+                Some(2),
+                Some(1),
+                Body::StatusChange(PlayerStatus::Viewing),
+            )
+        };
         node.on_datagram(now, viewer, false, &encode(&request).unwrap());
         let packets: Vec<_> = node
             .drain_out()
@@ -2426,7 +2399,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let ack = mk(state.seq, Some(2), Some(1), Some("g"), Body::Ack);
+        let ack = Message::ack(state.seq, "g", Some(2), Some(1));
         node.on_datagram(now, deputy, false, &encode(&ack).unwrap());
         assert_eq!(node.phase(), PhaseKind::Lobby);
         assert!(node.drain_events().iter().any(
@@ -2458,7 +2431,7 @@ mod tests {
         assert_eq!(decode(&bytes).unwrap().seq, i64::MAX - 1);
 
         let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
-        let discover = encode(&mk(1, None, None, None, Body::Discover)).unwrap();
+        let discover = encode(&Message::discover(1)).unwrap();
         node.on_datagram(now, from, false, &discover);
         let Out::Unicast(_, bytes) = node.drain_out().pop().unwrap() else {
             panic!("ожидался ответ на Discover");
