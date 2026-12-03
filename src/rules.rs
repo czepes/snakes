@@ -209,38 +209,54 @@ impl World {
         self.snakes.len() != before
     }
 
-    /// Ищет квадрат 5×5 без чужих клеток (с учётом замыкания поля), ставит голову
-    /// в центр, хвост — в случайную соседнюю клетку. Обе клетки без еды.
-    pub fn place_snake(&mut self, owner: i32, rng: &mut Rng) -> bool {
-        let occupied = self.occupied();
-        let foods: HashSet<Cell> = self.foods.iter().copied().collect();
-        let (w, h) = (self.cfg.width, self.cfg.height);
+    fn cells(&self) -> impl Iterator<Item = Cell> + '_ {
+        (0..self.cfg.height).flat_map(|y| (0..self.cfg.width).map(move |x| (x, y)))
+    }
 
-        let mut centers: Vec<Cell> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).collect();
-        rng.shuffle(&mut centers);
-
-        for center in centers {
-            if foods.contains(&center) {
-                continue;
-            }
-            let square_free = (-2..=2).all(|dy| {
+    fn spawn_center_free(&self, center: Cell, occupied: &HashSet<Cell>) -> bool {
+        !self.foods.contains(&center)
+            && (-2..=2).all(|dy| {
                 (-2..=2).all(|dx| !occupied.contains(&self.wrap((center.0 + dx, center.1 + dy))))
-            });
-            if !square_free {
+            })
+    }
+
+    pub fn can_place_snake(&self) -> bool {
+        if self.snakes.len() >= crate::wire::MAX_SNAKES {
+            return false;
+        }
+        let occupied = self.occupied();
+        self.cells().any(|center| {
+            self.spawn_center_free(center, &occupied)
+                && [Dir::Up, Dir::Down, Dir::Left, Dir::Right]
+                    .into_iter()
+                    .any(|d| !self.foods.contains(&self.advance(center, d)))
+        })
+    }
+
+    /// Ищет свободный квадрат 5×5 и случайное размещение головы и хвоста без еды.
+    pub fn place_snake(&mut self, owner: i32, rng: &mut Rng) -> bool {
+        if self.snakes.len() >= crate::wire::MAX_SNAKES {
+            return false;
+        }
+        let occupied = self.occupied();
+        let mut centers: Vec<_> = self.cells().collect();
+        rng.shuffle(&mut centers);
+        for head in centers {
+            if !self.spawn_center_free(head, &occupied) {
                 continue;
             }
             let mut dirs = [Dir::Up, Dir::Down, Dir::Left, Dir::Right];
             rng.shuffle(&mut dirs);
-            for d in dirs {
-                let tail = self.advance(center, d);
-                if !foods.contains(&tail) {
-                    self.snakes.push(Snake {
-                        owner,
-                        cells: VecDeque::from([center, tail]),
-                        dir: d.opposite(),
-                    });
-                    return true;
-                }
+            if let Some(d) = dirs
+                .into_iter()
+                .find(|&d| !self.foods.contains(&self.advance(head, d)))
+            {
+                self.snakes.push(Snake {
+                    owner,
+                    cells: VecDeque::from([head, self.advance(head, d)]),
+                    dir: d.opposite(),
+                });
+                return true;
             }
         }
         false
@@ -379,6 +395,27 @@ mod tests {
 
     fn no_steer() -> HashMap<i32, Dir> {
         HashMap::new()
+    }
+
+    #[test]
+    fn spawn_square_checks_every_cell_in_both_axes_including_torus_edges() {
+        let w = World::new(cfg());
+        for center in [(0, 0), (4, 6)] {
+            assert!(w.spawn_center_free(center, &HashSet::new()));
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let occupied = HashSet::from([w.wrap((center.0 + dx, center.1 + dy))]);
+                    assert!(
+                        !w.spawn_center_free(center, &occupied),
+                        "пропущена клетка {dx},{dy} вокруг {center:?}"
+                    );
+                }
+            }
+            for offset in [(3, 0), (-3, 0), (0, 3), (0, -3)] {
+                let occupied = HashSet::from([w.wrap((center.0 + offset.0, center.1 + offset.1))]);
+                assert!(w.spawn_center_free(center, &occupied));
+            }
+        }
     }
 
     #[test]

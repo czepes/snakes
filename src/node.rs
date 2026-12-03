@@ -25,10 +25,14 @@ use std::time::{Duration, Instant};
 
 use crate::catalog::{Catalog, Entry, GameKey, Source};
 use crate::reliable::{Fault, Kind, Out, Outbox, Reliable, confirms, describe};
-use crate::rules::{Rng, Snake, World};
+use crate::rules::{Rng, World};
 use crate::wire::*;
 
 mod joining;
+mod snapshot;
+use snapshot::validate_state;
+#[cfg(test)]
+mod snapshot_tests;
 use joining::{JoinStep, Joining};
 
 /// Общий срок на присоединение: ACK, конфигурация и первое состояние.
@@ -265,62 +269,6 @@ fn accept_request(
     true
 }
 
-/// Проверяет снимок состояния и превращает его в мир. Проверка намеренно
-/// мягкая в деталях правил: цель — не пропустить мусор, а не отвергнуть
-/// корректное состояние чужой реализации.
-fn validate_state(
-    cfg: Config,
-    s: &StateMsg,
-) -> Result<(World, Vec<PlayerInfo>, i32), &'static str> {
-    if s.order < 0 {
-        return Err("отрицательный state_order");
-    }
-    if s.players.is_empty() || s.players.len() > MAX_PLAYERS {
-        return Err("неверное число участников");
-    }
-    if s.snakes.len() > MAX_SNAKES {
-        return Err("слишком много змеек");
-    }
-    let mut ids: Vec<i32> = s.players.iter().map(|p| p.id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    if ids.len() != s.players.len() {
-        return Err("повторяющиеся ID участников");
-    }
-    if s.players
-        .iter()
-        .filter(|p| p.role == NodeRole::Master)
-        .count()
-        != 1
-    {
-        return Err("в состоянии должен быть ровно один MASTER");
-    }
-    if s.players
-        .iter()
-        .filter(|p| p.role == NodeRole::Deputy)
-        .count()
-        > 1
-    {
-        return Err("в состоянии больше одного DEPUTY");
-    }
-    let mut world = World::new(cfg);
-    for ws in &s.snakes {
-        if !s.players.iter().any(|p| p.id == ws.player_id) {
-            return Err("змейка без владельца");
-        }
-        if world.snake(ws.player_id).is_some() {
-            return Err("две змейки одного игрока");
-        }
-        world
-            .snakes
-            .push(Snake::from_wire(ws, cfg.width, cfg.height).ok_or("некорректная змейка")?);
-    }
-    world.foods = s.foods.iter().map(|&c| world.wrap(c)).collect();
-    let max_id = ids.last().copied().unwrap_or(0);
-    let next_id = s.next_player_id.max(max_id.saturating_add(1));
-    Ok((world, s.players.clone(), next_id))
-}
-
 // ───────────────────────────────── Игра ──────────────────────────────────────
 
 impl Game {
@@ -421,7 +369,7 @@ impl Game {
         Announcement {
             players: self.build_state().players,
             config: self.cfg(),
-            can_join: self.players.len() < MAX_PLAYERS,
+            can_join: self.players.len() < MAX_PLAYERS && self.world.can_place_snake(),
             game_name: self.name.clone(),
         }
     }
@@ -492,6 +440,8 @@ impl Game {
         }
         self.world.remove_snake(id);
         self.m.steers.remove(&id);
+        self.m.steer_seq.remove(&id);
+        self.m.status_seq.remove(&id);
     }
 
     /// Меняет статус участника. `Ok(true)` — статус изменился.
@@ -563,22 +513,32 @@ impl Game {
         true
     }
 
+    fn join_request<'a>(&self, msg: &'a Message) -> Option<(PlayerType, &'a str, PlayerStatus)> {
+        let Body::Join {
+            ptype,
+            player_name,
+            game_name,
+            status,
+        } = &msg.body
+        else {
+            return None;
+        };
+        if game_name != &self.name
+            || msg.sender_id.is_some()
+            || msg.receiver_id.is_some_and(|id| id != self.my_id)
+        {
+            return None;
+        }
+        Some((*ptype, player_name, *status))
+    }
+
     /// Допуск endpoint: повтор в пределах окна возвращает прежний ответ,
     /// новый Join подключённого адреса — имеющийся ID. Новая змейка размещается
     /// только при допуске нового участника в статусе PLAYING.
     fn m_join(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: &Message) -> Flow {
-        let Body::Join {
-            ptype,
-            ref player_name,
-            status,
-            ..
-        } = msg.body
-        else {
+        let Some((ptype, player_name, status)) = self.join_request(msg) else {
             return Flow::Continue;
         };
-        if msg.sender_id.is_some() || msg.receiver_id.is_some_and(|id| id != self.my_id) {
-            return Flow::Continue;
-        }
 
         // Уже подключённый endpoint получает прежний ID без новой змейки.
         if let Some(existing) = self.players.iter().find(|p| p.addr == Some(from)) {
@@ -614,7 +574,7 @@ impl Game {
         }
         self.next_id += 1;
         self.players.push(PlayerInfo {
-            name: player_name.clone(),
+            name: player_name.to_owned(),
             id,
             addr: Some(from),
             role: NodeRole::Normal,
@@ -854,19 +814,14 @@ impl Game {
 
     // ───────────────────────── Действия участника ────────────────────────────
 
-    /// Применяет снимок состояния. `Err` — участника удалили из игры.
-    /// Некорректный снимок оставляет прежний мир; новизну order проверяет вызывающий.
-    /// Статус берётся из State, а не из ACK на запрос переключения режима.
-    fn apply_state(&mut self, cx: &mut Ctx, s: StateMsg) -> Result<(), String> {
-        let (world, players, next_id) = match validate_state(self.cfg(), &s) {
-            Ok(v) => v,
-            Err(why) => {
-                cx.ev.push(Event::Notice(format!(
-                    "Получено некорректное состояние: {why}"
-                )));
-                return Ok(());
-            }
-        };
+    /// Применяет проверенный снимок. Статус берётся из State, а не из ACK.
+    fn apply_state(&mut self, cx: &mut Ctx, state: snapshot::Snapshot) -> Result<(), String> {
+        let snapshot::Snapshot {
+            world,
+            players,
+            next_id,
+            order,
+        } = state;
         let Some(me) = players.iter().find(|p| p.id == self.my_id) else {
             return Err("Вас удалили из игры".into());
         };
@@ -880,7 +835,7 @@ impl Game {
         }
         self.world = world;
         self.players = players;
-        self.order = s.order;
+        self.order = order;
         self.next_id = next_id;
         Ok(())
     }
@@ -900,6 +855,13 @@ impl Game {
         ) {
             return Flow::Continue;
         }
+        let state = match snapshot::validate_message(self.cfg(), from, &msg) {
+            Ok(state) => state,
+            Err(why) => {
+                cx.notice(format!("Получено некорректное состояние: {why}"));
+                return Flow::Continue;
+            }
+        };
         self.failover_used = false;
         self.rel.touch(from, cx.now);
         if !accept_request(
@@ -913,16 +875,17 @@ impl Game {
         ) {
             return Flow::Continue;
         }
+        if let Some(state) = state
+            && state.order > self.order
+            && let Err(why) = self.apply_state(cx, state)
+        {
+            return Flow::Ended(why);
+        }
         self.p_apply_request(cx, from, msg.body)
     }
 
     fn p_apply_request(&mut self, cx: &mut Ctx, from: SocketAddrV4, body: Body) -> Flow {
         match body {
-            Body::State(s) if s.order > self.order => {
-                if let Err(why) = self.apply_state(cx, s) {
-                    return Flow::Ended(why);
-                }
-            }
             Body::Error { request_seq, text }
                 if self.rel.reject_status_change(from, request_seq) =>
             {
@@ -932,7 +895,9 @@ impl Game {
                 sender: Some(NodeRole::Normal),
                 receiver: Some(NodeRole::Master),
                 order,
-            } if self.role == NodeRole::Deputy => return self.become_master(cx, Some(order)),
+            } if self.role == NodeRole::Deputy && order >= self.order => {
+                return self.become_master(cx, Some(order));
+            }
             Body::RoleChange {
                 receiver: Some(NodeRole::Deputy),
                 order,
@@ -1609,6 +1574,8 @@ impl Node {
             ob,
             events,
             rng,
+            local_ips,
+            my_port,
             ..
         } = self;
         let mut cx = Ctx {
@@ -1621,7 +1588,9 @@ impl Node {
         let mut join_step = JoinStep::Wait;
         match phase {
             Phase::Lobby => {}
-            Phase::Joining(j) => join_step = j.on_message(&mut cx, from, msg),
+            Phase::Joining(j) => {
+                join_step = j.on_message(&mut cx, from, msg, (local_ips, *my_port))
+            }
             Phase::InGame(g) => flow = g.on_message(&mut cx, from, msg),
         }
         self.finish_join(join_step);
@@ -1819,6 +1788,187 @@ mod tests {
         node.on_datagram(now, addr, false, &encode(&join).unwrap());
         node.drain_out();
         node.drain_events();
+    }
+
+    #[test]
+    fn mismatched_join_names_do_not_admit_or_advance_the_window() {
+        let now = Instant::now();
+        let mut node = host_at_order(now, 0);
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
+        let mut join = mk(
+            5000,
+            None,
+            None,
+            Some("g"),
+            Body::Join {
+                ptype: PlayerType::Human,
+                player_name: "client".into(),
+                game_name: "other".into(),
+                status: PlayerStatus::Viewing,
+            },
+        );
+        node.on_datagram(now, peer, false, &encode(&join).unwrap());
+        assert_eq!(node.game_view().unwrap().players.len(), 1);
+        assert!(node.drain_out().is_empty());
+        join.seq = 1;
+        let Body::Join { game_name, .. } = &mut join.body else {
+            unreachable!()
+        };
+        *game_name = "g".into();
+        for (sender_id, receiver_id) in [(Some(2), None), (None, Some(9))] {
+            let wrong = Message {
+                seq: 5001,
+                sender_id,
+                receiver_id,
+                ..join.clone()
+            };
+            node.on_datagram(now, peer, false, &encode(&wrong).unwrap());
+            assert_eq!(node.game_view().unwrap().players.len(), 1);
+            assert!(node.drain_out().is_empty());
+        }
+        node.on_datagram(now, peer, false, &encode(&join).unwrap());
+        assert_eq!(node.game_view().unwrap().players.len(), 2);
+    }
+
+    #[test]
+    fn stale_handover_is_acked_without_changing_role_or_world() {
+        let now = Instant::now();
+        let mut node = deputy_at_order(now, 10);
+        let master = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
+        let handover = mk(
+            50,
+            Some(2),
+            Some(1),
+            Some("g"),
+            Body::RoleChange {
+                sender: Some(NodeRole::Normal),
+                receiver: Some(NodeRole::Master),
+                order: 9,
+            },
+        );
+        node.on_datagram(now, master, false, &encode(&handover).unwrap());
+        let view = node.game_view().unwrap();
+        assert_eq!(view.role, NodeRole::Deputy);
+        assert_eq!(view.order, 10);
+        assert_eq!(view.players.len(), 2);
+        assert!(node.drain_out().iter().any(|out| match out {
+            Out::Unicast(to, bytes) if *to == master => {
+                let reply = decode(bytes).unwrap();
+                reply.seq == handover.seq && matches!(reply.body, Body::Ack)
+            }
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn current_or_newer_handover_promotes_the_deputy_and_increases_order() {
+        let now = Instant::now();
+        let master = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
+        for order in [10, 11, 20] {
+            let mut node = deputy_at_order(now, 10);
+            let handover = mk(
+                50,
+                Some(2),
+                Some(1),
+                Some("g"),
+                Body::RoleChange {
+                    sender: Some(NodeRole::Normal),
+                    receiver: Some(NodeRole::Master),
+                    order,
+                },
+            );
+            node.on_datagram(now, master, false, &encode(&handover).unwrap());
+            let view = node.game_view().unwrap();
+            assert_eq!(view.role, NodeRole::Master);
+            assert_eq!(view.order, order.max(11));
+            assert_eq!(view.players.len(), 1);
+        }
+    }
+
+    #[test]
+    fn leaving_removes_command_watermarks_but_keeps_the_replay_window() {
+        let now = Instant::now();
+        let mut node = host_at_order(now, 0);
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
+        for round in 0..80 {
+            let base = round * 4 + 1;
+            let join = mk(
+                base,
+                None,
+                None,
+                Some("g"),
+                Body::Join {
+                    ptype: PlayerType::Human,
+                    player_name: "viewer".into(),
+                    game_name: "g".into(),
+                    status: PlayerStatus::Viewing,
+                },
+            );
+            node.on_datagram(now, peer, false, &encode(&join).unwrap());
+            let id = node.game_view().unwrap().players[1].id;
+            for (offset, body) in [
+                (1, Body::Steer(Dir::Up)),
+                (2, Body::StatusChange(PlayerStatus::Viewing)),
+                (3, Body::Leave),
+            ] {
+                let msg = mk(base + offset, Some(id), Some(1), Some("g"), body);
+                node.on_datagram(now, peer, false, &encode(&msg).unwrap());
+            }
+            let Phase::InGame(game) = &node.phase else {
+                unreachable!()
+            };
+            assert!(game.m.steer_seq.is_empty());
+            assert!(game.m.status_seq.is_empty());
+            node.drain_out();
+            let leave = mk(base + 3, Some(id), Some(1), Some("g"), Body::Leave);
+            node.on_datagram(now, peer, false, &encode(&leave).unwrap());
+            assert_eq!(
+                node.drain_out().len(),
+                1,
+                "повтор Leave всё ещё подтверждается"
+            );
+        }
+    }
+
+    #[test]
+    fn announcement_reports_real_playing_availability_without_changing_the_world() {
+        let now = Instant::now();
+        let mut node = host_at_order(now, 0);
+        let Phase::InGame(game) = &mut node.phase else {
+            unreachable!()
+        };
+        assert!(game.announcement().can_join);
+        game.world.cfg.width = 10;
+        game.world.cfg.height = 10;
+        game.world.snakes[0].cells = (0..10)
+            .map(|x| (x, 0))
+            .chain((1..=5).map(|y| (9, y)))
+            .chain((0..9).rev().map(|x| (x, 5)))
+            .collect();
+        let before = game.build_state();
+        assert!(!game.announcement().can_join, "нет свободного квадрата 5×5");
+        assert_eq!(game.build_state(), before);
+        game.world.snakes.clear();
+        assert!(game.announcement().can_join);
+        game.world.foods = (0..10).flat_map(|y| (0..10).map(move |x| (x, y))).collect();
+        assert!(
+            !game.announcement().can_join,
+            "еда не допускает размещение головы и хвоста"
+        );
+        game.world.foods.clear();
+        game.world.cfg = Config::default();
+        for id in 1..=4 {
+            assert!(game.world.place_snake(id, &mut node.rng));
+        }
+        assert!(!game.announcement().can_join, "достигнут лимит змеек");
+        game.world.snakes.clear();
+        game.players = (1..=6)
+            .map(|id| PlayerInfo {
+                id,
+                ..game.players[0].clone()
+            })
+            .collect();
+        assert!(!game.announcement().can_join, "достигнут лимит участников");
     }
 
     #[test]

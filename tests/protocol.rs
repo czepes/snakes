@@ -41,6 +41,36 @@ fn udp_transport_preserves_source_endpoint_and_discards_oversized_packets() {
 }
 
 #[test]
+fn decoder_rejects_state_collections_above_protocol_limits() {
+    let mut message = Message {
+        seq: 1,
+        sender_id: Some(1),
+        receiver_id: Some(2),
+        game_name: Some("g".into()),
+        body: Body::State(StateMsg {
+            order: 1,
+            snakes: vec![],
+            foods: (0..15).map(|x| (x, 0)).collect(),
+            players: vec![],
+            next_player_id: 1,
+        }),
+    };
+    assert!(decode(&encode(&message).unwrap()).is_err(), "15 foods");
+    let Body::State(state) = &mut message.body else {
+        unreachable!()
+    };
+    state.foods.clear();
+    state.snakes = (1..=5)
+        .map(|id| WireSnake {
+            player_id: id,
+            points: vec![(0, 0), (1, 0)],
+            dir: Dir::Left,
+        })
+        .collect();
+    assert!(decode(&encode(&message).unwrap()).is_err(), "5 snakes");
+}
+
+#[test]
 fn maximum_legal_state_fits_in_one_datagram_and_roundtrips() {
     let first_id = i32::MAX - 6;
     let players = (0..6)

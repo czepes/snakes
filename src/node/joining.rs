@@ -1,6 +1,6 @@
 //! Регистрация участника: ожидание ACK, конфигурации и снимка в любом порядке.
 
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use crate::catalog::GameKey;
@@ -28,7 +28,8 @@ pub(super) struct Joining {
     my_id: Option<i32>,
     early_id: Option<i32>,
     master_id: Option<i32>,
-    buffered: Option<(StateMsg, Option<i32>)>,
+    buffered: Option<StateMsg>,
+    observed_endpoint: Option<SocketAddrV4>,
     last_discover: Instant,
     last_search_discover: Option<Instant>,
     rel: Reliable,
@@ -82,6 +83,7 @@ impl Joining {
             early_id: None,
             master_id: None,
             buffered: None,
+            observed_endpoint: None,
             last_discover: cx.now,
             last_search_discover: None,
             rel,
@@ -200,6 +202,7 @@ impl Joining {
         cx: &mut Ctx,
         from: SocketAddrV4,
         msg: Message,
+        local: (&[Ipv4Addr], u16),
     ) -> JoinStep {
         if let Some(step) = self.expire(cx) {
             return step;
@@ -210,6 +213,11 @@ impl Joining {
         {
             return JoinStep::Wait;
         }
+        if let Body::State(state) = &msg.body
+            && !self.matches_state(from, &msg, state, local)
+        {
+            return JoinStep::Wait;
+        }
         if matches!(
             msg.body,
             Body::State(_) | Body::Ping | Body::RoleChange { .. } | Body::Error { .. }
@@ -217,6 +225,35 @@ impl Joining {
             self.rel.touch(from, cx.now);
         }
         self.handle_message(cx, from, msg)
+    }
+
+    fn matches_state(
+        &self,
+        from: SocketAddrV4,
+        msg: &Message,
+        state: &StateMsg,
+        local: (&[Ipv4Addr], u16),
+    ) -> bool {
+        if super::snapshot::validate_players(state).is_err()
+            || !super::snapshot::matches_sender(state, from, msg.sender_id)
+        {
+            return false;
+        }
+        let Some(me) = state.players.iter().find(|p| Some(p.id) == msg.receiver_id) else {
+            return false;
+        };
+        let local_owner = state.players.iter().find(|p| {
+            p.addr
+                .is_some_and(|a| a.port() == local.1 && local.0.contains(a.ip()))
+        });
+        me.role != NodeRole::Master
+            && local_owner.is_none_or(|p| p.id == me.id)
+            && self
+                .observed_endpoint
+                .is_none_or(|addr| me.addr == Some(addr))
+            && self
+                .cfg
+                .is_none_or(|cfg| validate_state(cfg, state).is_ok())
     }
 
     fn matches_ids(&self, msg: &Message) -> bool {
@@ -273,6 +310,9 @@ impl Joining {
     }
 
     fn on_ack(&mut self, cx: &mut Ctx, from: SocketAddrV4, msg: &Message) -> Option<String> {
+        if self.master_id.is_some() && self.master_id != msg.sender_id {
+            return None;
+        }
         if let Some(p) = self.rel.on_ack(cx.now, from, msg)
             && matches!(p.msg.body, Body::Join { .. })
         {
@@ -303,12 +343,15 @@ impl Joining {
             &self.key.name,
         ) {
             self.early_id = self.early_id.or(msg.receiver_id);
-            let newer = self
-                .buffered
-                .as_ref()
-                .is_none_or(|(b, _)| state.order > b.order);
+            self.master_id = self.master_id.or(msg.sender_id);
+            self.observed_endpoint = state
+                .players
+                .iter()
+                .find(|p| Some(p.id) == msg.receiver_id)
+                .and_then(|p| p.addr);
+            let newer = self.buffered.as_ref().is_none_or(|b| state.order > b.order);
             if newer {
-                self.buffered = Some((state.clone(), msg.receiver_id));
+                self.buffered = Some(state.clone());
             }
         }
     }
@@ -321,17 +364,22 @@ impl Joining {
         let Some(cfg) = self.cfg else {
             return JoinStep::Wait;
         };
-        let Some((state, rid)) = self.buffered.take() else {
+        let Some(my_id) = self.my_id else {
             return JoinStep::Wait;
         };
-        let Some(my_id) = self.my_id.or(rid) else {
-            self.buffered = Some((state, rid));
+        let Some(state) = self.buffered.take() else {
             return JoinStep::Wait;
         };
-        let (world, players, next_id) = match validate_state(cfg, &state) {
+        let super::snapshot::Snapshot {
+            world,
+            players,
+            next_id,
+            ..
+        } = match validate_state(cfg, &state) {
             Ok(v) => v,
             Err(why) => {
-                return JoinStep::Failed(format!("Получено некорректное состояние игры: {why}"));
+                cx.notice(format!("Получено некорректное состояние игры: {why}"));
+                return JoinStep::Wait;
             }
         };
         let Some(me) = players.iter().find(|p| p.id == my_id).cloned() else {

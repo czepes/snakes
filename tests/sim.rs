@@ -1867,8 +1867,14 @@ fn states_apply_in_order_and_old_ones_are_ignored() {
         game_name: Some("g".into()),
         body: Body::State(StateMsg {
             order: 1,
-            snakes: vec![],
-            foods: vec![],
+            snakes: sim
+                .view(0)
+                .world
+                .snakes
+                .iter()
+                .map(|s| s.to_wire(sim.view(0).cfg.width, sim.view(0).cfg.height))
+                .collect(),
+            foods: sim.view(0).world.foods.clone(),
             players: sim.view(0).players.to_vec(),
             next_player_id: 3,
         }),
@@ -2048,8 +2054,14 @@ fn participant_checks_both_master_ids_before_acknowledging_or_applying_state() {
         game_name: Some("g".into()),
         body: Body::State(StateMsg {
             order: before + 1,
-            snakes: vec![],
-            foods: vec![],
+            snakes: sim
+                .view(0)
+                .world
+                .snakes
+                .iter()
+                .map(|s| s.to_wire(sim.view(0).cfg.width, sim.view(0).cfg.height))
+                .collect(),
+            foods: sim.view(0).world.foods.clone(),
             players: sim.view(0).players.to_vec(),
             next_player_id: 3,
         }),

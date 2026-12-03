@@ -27,6 +27,7 @@ pub const MAX_GAME_NAME: usize = 32;
 pub const MAX_ERROR_TEXT: usize = 128;
 pub const MAX_PLAYERS: usize = 6;
 pub const MAX_SNAKES: usize = 4;
+pub const MAX_FOODS: usize = 14;
 
 // ───────────────────────────── Доменные типы ─────────────────────────────────
 
@@ -537,10 +538,10 @@ fn state_to_proto(s: &StateMsg) -> proto::GameState {
 }
 
 fn state_from_proto(s: proto::GameState) -> Result<StateMsg, DecodeError> {
-    if s.snakes.len() > 64 {
+    if s.snakes.len() > MAX_SNAKES {
         return Err(DecodeError("too many snakes"));
     }
-    if s.foods.len() > 256 {
+    if s.foods.len() > MAX_FOODS {
         return Err(DecodeError("too many foods"));
     }
     Ok(StateMsg {

@@ -16,6 +16,8 @@ use crate::wire::{
 
 /// Сколько запись живёт без новых анонсов.
 pub const ENTRY_TTL: Duration = Duration::from_millis(3000);
+/// Новые игры сверх бюджета игнорируются до истечения существующих записей.
+pub const MAX_ENTRIES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -96,6 +98,7 @@ impl Catalog {
         games: &[Announcement],
         source: Source,
     ) {
+        self.expire(now);
         for g in games {
             if !valid_game_name(&g.game_name)
                 || !g.config.is_valid()
@@ -107,6 +110,9 @@ impl Catalog {
                 name: g.game_name.clone(),
                 addr: from,
             };
+            if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
+                continue;
+            }
             let entry = self.entries.entry(key.clone()).or_insert_with(|| Entry {
                 key,
                 config: g.config,
@@ -244,6 +250,51 @@ mod tests {
         let entry = c.list()[0];
         assert!(!entry.can_play());
         assert!(entry.can_watch());
+    }
+
+    #[test]
+    fn catalog_flood_is_bounded_without_evicting_live_games_or_blocking_updates() {
+        let now = Instant::now();
+        let mut c = Catalog::new();
+        for i in 0..2000 {
+            c.ingest(now, a(1), &[ann(&format!("g{i}"), 1)], Source::Lan);
+        }
+        assert!(c.list().len() <= 256);
+        let first = GameKey {
+            name: "g0".into(),
+            addr: a(1),
+        };
+        c.ingest(
+            now + Duration::from_secs(2),
+            a(1),
+            &[ann("g0", 2)],
+            Source::Server,
+        );
+        assert_eq!(c.get(&first).unwrap().participants(), 2);
+        assert!(
+            c.get(&first)
+                .unwrap()
+                .from_server(now + Duration::from_secs(2))
+        );
+        c.ingest(
+            now + Duration::from_secs(4),
+            a(2),
+            &[ann("new", 1)],
+            Source::Lan,
+        );
+        assert_eq!(
+            c.list().len(),
+            2,
+            "истёкшие записи освобождают бюджет при приёме"
+        );
+        assert!(c.get(&first).is_some());
+        assert!(
+            c.get(&GameKey {
+                name: "new".into(),
+                addr: a(2)
+            })
+            .is_some()
+        );
     }
 
     #[test]
