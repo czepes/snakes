@@ -30,7 +30,6 @@ const HELP: &str = "\
   --no-multicast      не использовать multicast (только сервер и прямые адреса)
   --no-animations     отключить все анимации интерфейса
   --direction         показывать направление головы змейки
-  --port ПОРТ         фиксированный UDP-порт игрового сокета (по умолчанию выбирает ОС)
   --log ФАЙЛ          писать журнал протокола в файл (или переменная $SNAKE_LOG)
   -h, --help          эта справка
 ";
@@ -41,7 +40,6 @@ struct Args {
     animations: bool,
     direction: bool,
     boom: bool,
-    port: Option<u16>,
     name: String,
     log: Option<String>,
 }
@@ -59,7 +57,6 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Option<Args
         animations: true,
         direction: false,
         boom: false,
-        port: None,
         name: std::env::var("SNAKE_NAME")
             .or_else(|_| std::env::var("USER"))
             .unwrap_or_default(),
@@ -81,13 +78,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Option<Args
             "--server" => a.server = Some(value("host:port")?),
             "--name" => a.name = value("имя")?,
             "--log" => a.log = Some(value("файл")?),
-            "--port" => {
-                a.port = Some(
-                    value("порт")?
-                        .parse()
-                        .map_err(|_| "порт должен быть числом 1–65535".to_owned())?,
-                )
-            }
+            "--port" => return Err("--port больше не поддерживается: новой сессии нужен новый UDP endpoint; порт выбирает ОС".into()),
             other => return Err(format!("неизвестный параметр {other}; см. --help")),
         }
     }
@@ -114,7 +105,7 @@ fn main() -> ExitCode {
     };
 
     let start = Instant::now();
-    let mut net = match Net::open(args.port, args.multicast, start) {
+    let mut net = match Net::open(None, args.multicast, start) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("Не удалось открыть UDP-сокет: {e}");
@@ -124,13 +115,7 @@ fn main() -> ExitCode {
 
     let seed =
         unix_secs() ^ u64::from(std::process::id()).rotate_left(32) ^ u64::from(net.local_port());
-    // Для нового сеанса на прежнем порту счётчик msg_seq должен превышать всё, что слали раньше.
-    let first_seq = if args.port.is_some() {
-        (unix_secs() as i64) * 100
-    } else {
-        1
-    };
-    let mut node = Node::new(start, seed, first_seq);
+    let mut node = Node::new(start, seed, 1);
     node.set_local(net.local_ips(), net.local_port());
 
     let mut log = args
@@ -233,6 +218,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_port_is_rejected_instead_of_reusing_a_previous_session_endpoint() {
+        for value in ["0", "45101", "65535"] {
+            let result = parse_args_from(["--port", value].map(str::to_owned));
+            assert!(matches!(result, Err(reason) if reason.contains("endpoint")));
+        }
+        assert!(!HELP.contains("--port"));
+    }
 
     #[test]
     fn boom_is_opt_in_and_hidden_from_help() {
