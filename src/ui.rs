@@ -29,8 +29,20 @@ use animations::{Animations, BoardViewport};
 
 use crate::node::{Command, Event, GameView, Node, PhaseKind};
 use crate::wire::{
-    Config, Dir, MAX_SNAKES, NodeRole, PlayerInfo, PlayerStatus, valid_game_name, valid_player_name,
+    Config, Dir, MAX_PLAYERS, MAX_SNAKES, NodeRole, PlayerInfo, PlayerStatus, valid_game_name,
+    valid_player_name,
 };
+
+const GAME_HEADER_HEIGHT: u16 = 2;
+const GAME_FOOTER_HEIGHT: u16 = 2;
+const PLAYERS_HEIGHT: u16 = MAX_PLAYERS as u16 + 3;
+const PARAMETERS_HEIGHT: u16 = 7;
+const CONTROLS_HEIGHT: u16 = 9;
+// Полная игра и все подсказки должны помещаться ещё до входа в неё.
+const MIN_TERMINAL_SIZE: (u16, u16) = (
+    100,
+    GAME_HEADER_HEIGHT + PLAYERS_HEIGHT + PARAMETERS_HEIGHT + CONTROLS_HEIGHT + GAME_FOOTER_HEIGHT,
+);
 
 const PALETTE: [Color; 6] = [
     Color::LightRed,
@@ -448,28 +460,10 @@ impl Ui {
         })
     }
 
-    fn min_size(&self, node: &Node) -> (u16, u16, &'static str) {
-        match node.phase() {
-            PhaseKind::InGame => {
-                let height = node.game_view().map_or(24, |v| {
-                    let players_h = (v.players.len() as u16 + 3).max(5);
-                    players_h + 7 + game_controls(&v).len() as u16 + 2 + 4
-                });
-                (100, height, "игрового экрана")
-            }
-            PhaseKind::Joining => (64, 10, "экрана подключения"),
-            PhaseKind::Lobby => match self.screen {
-                Screen::Create => (64, 16, "формы создания игры"),
-                Screen::EditName => (44, 6, "ввода имени"),
-                Screen::Lobby => (80, 18, "лобби"),
-            },
-        }
-    }
-
     // ───────────────────────────── Отрисовка ─────────────────────────────────
 
-    fn draw_too_small(&self, f: &mut Frame, node: &Node) -> bool {
-        let (min_w, min_h, label) = self.min_size(node);
+    fn draw_too_small(&self, f: &mut Frame) -> bool {
+        let (min_w, min_h) = MIN_TERMINAL_SIZE;
         let area = f.area();
 
         if area.width >= min_w && area.height >= min_h {
@@ -491,7 +485,7 @@ impl Ui {
             Line::from(format!("Нужно:   {min_w} × {min_h}")),
             Line::from(""),
             Line::from(Span::styled(
-                format!("для {label}"),
+                "для всех экранов приложения",
                 Style::new().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
@@ -501,7 +495,7 @@ impl Ui {
         ];
 
         // Блок по центру: ширина = max(длина строк, 24), высота = число строк + 2 (рамка).
-        let w = (text.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 4)
+        let w = (text.iter().map(|l| l.width()).max().unwrap() as u16 + 4)
             .max(28)
             .min(area.width);
         let h = (text.len() as u16 + 2).min(area.height);
@@ -532,7 +526,7 @@ impl Ui {
         self.animations
             .update(node.phase(), view.as_ref(), &self.player_colors, now);
 
-        if self.draw_too_small(f, node) {
+        if self.draw_too_small(f) {
             return;
         }
 
@@ -815,9 +809,9 @@ impl Ui {
 
     fn draw_game(&mut self, f: &mut Frame, v: &GameView, now: Instant) {
         let rows = Layout::vertical([
-            Constraint::Length(2),
+            Constraint::Length(GAME_HEADER_HEIGHT),
             Constraint::Min(6),
-            Constraint::Length(2),
+            Constraint::Length(GAME_FOOTER_HEIGHT),
         ])
         .split(f.area());
 
@@ -948,12 +942,11 @@ impl Ui {
     }
 
     fn draw_side(&self, f: &mut Frame, v: &GameView, area: Rect) {
-        let players_h = (v.players.len() as u16 + 3).max(5);
         let controls = game_controls(v);
         let parts = Layout::vertical([
-            Constraint::Length(players_h),
-            Constraint::Length(7),
-            Constraint::Length(controls.len() as u16 + 2),
+            Constraint::Length(PLAYERS_HEIGHT),
+            Constraint::Length(PARAMETERS_HEIGHT),
+            Constraint::Length(CONTROLS_HEIGHT),
             Constraint::Min(0),
         ])
         .split(area);
@@ -1086,6 +1079,3 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
         height: h,
     }
 }
-
-#[allow(dead_code)]
-fn _text_is_used(_: Text) {}

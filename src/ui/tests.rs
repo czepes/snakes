@@ -103,7 +103,7 @@ fn joining_screen_shows_the_separate_recovery_timer() {
     );
     node.on_tick(now + Duration::from_secs(5));
     let mut ui = Ui::with_animations("Игрок".into(), false);
-    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    let mut terminal = minimum_terminal();
     terminal
         .draw(|f| ui.draw(f, &node, now + Duration::from_millis(5500), true))
         .unwrap();
@@ -143,7 +143,7 @@ fn closed_game_can_still_be_joined_as_a_viewer() {
 
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     assert!(ui.handle_key(key(KeyCode::Enter), &node, now).is_none());
-    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    let mut terminal = minimum_terminal();
     terminal.draw(|f| ui.draw(f, &node, now, true)).unwrap();
     let text = terminal
         .backend()
@@ -236,7 +236,7 @@ fn create_form_rejects_invalid_configuration_without_a_command() {
     ui.handle_key(key(KeyCode::Backspace), &node, now);
     ui.handle_key(key(KeyCode::Char('9')), &node, now);
     assert!(ui.handle_key(key(KeyCode::Enter), &node, now).is_none());
-    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let mut terminal = minimum_terminal();
     terminal.draw(|f| ui.draw(f, &node, now, true)).unwrap();
     let text = terminal
         .backend()
@@ -319,23 +319,226 @@ fn game_sidebar_fits_all_sections_for_six_players() {
     }
 }
 
+fn minimum_terminal() -> Terminal<TestBackend> {
+    let (width, height) = MIN_TERMINAL_SIZE;
+    Terminal::new(TestBackend::new(width, height)).unwrap()
+}
+
+fn frame_text(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    buffer
+        .content
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn lobby_sized_window_keeps_game_visible_when_status_and_participants_change() {
+    use crate::wire::{Message, PlayerType, encode};
+
+    let now = Instant::now();
+    let mut node = Node::new(now, 42, 1);
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    let mut terminal = minimum_terminal();
+    terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+    assert!(frame_text(&terminal).contains("Доступные игры"));
+
+    host(&mut node, now);
+    for status in [
+        PlayerStatus::Playing,
+        PlayerStatus::Viewing,
+        PlayerStatus::Playing,
+    ] {
+        if node.game_view().unwrap().status != status {
+            node.command(now, Command::ToggleWatch);
+        }
+        assert_eq!(node.game_view().unwrap().status, status);
+        terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+        let text = frame_text(&terminal);
+        assert!(!text.contains("Терминал слишком мал"), "{text}");
+        assert!(text.contains("Поле"), "{text}");
+        assert!(text.contains("Ctrl+C — закрыть приложение"), "{text}");
+        assert!(
+            text.contains(if status == PlayerStatus::Playing {
+                "Вы играете"
+            } else {
+                "Вы наблюдаете"
+            }),
+            "{text}"
+        );
+    }
+
+    for id in 2..=MAX_PLAYERS {
+        let join = Message::join(
+            "test",
+            &format!("Участник{id}"),
+            PlayerType::Human,
+            PlayerStatus::Viewing,
+        );
+        let addr = format!("127.0.0.1:{}", 4000 + id).parse().unwrap();
+        node.on_datagram(now, addr, false, &encode(&join).unwrap());
+        assert_eq!(node.game_view().unwrap().players.len(), id);
+        terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+        let text = frame_text(&terminal);
+        for label in [
+            "Поле",
+            &format!("Участник{id}"),
+            "Состояние №",
+            "Ctrl+C — закрыть приложение",
+            "Вы играете",
+        ] {
+            assert!(text.contains(label), "Не отображается {label}: {text}");
+        }
+    }
+}
+
+#[test]
+fn minimum_window_fits_every_role_status_and_player_count_without_moving_sections() {
+    let now = Instant::now();
+    let mut node = Node::new(now, 42, 1);
+    host(&mut node, now);
+    let mut view = node.game_view().unwrap();
+    let players: Vec<_> = (1..=MAX_PLAYERS)
+        .map(|id| {
+            let mut player = view.players[0].clone();
+            player.id = id as i32;
+            player.name = format!("Участник{id}");
+            player
+        })
+        .collect();
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    let mut terminal = minimum_terminal();
+    let mut section_rows = None;
+    for count in 1..=MAX_PLAYERS {
+        view.players = &players[..count];
+        for role in [NodeRole::Normal, NodeRole::Deputy, NodeRole::Master] {
+            for status in [PlayerStatus::Viewing, PlayerStatus::Playing] {
+                view.role = role;
+                view.status = status;
+                terminal.draw(|f| ui.draw_game(f, &view, now)).unwrap();
+                let text = frame_text(&terminal);
+                for label in [
+                    format!("Участник{count}"),
+                    "Состояние №".into(),
+                    "Ctrl+C — закрыть приложение".into(),
+                ] {
+                    assert!(text.contains(&label), "Не отображается {label}: {text}");
+                }
+                for line in game_controls(&view) {
+                    assert!(text.contains(&line.to_string()), "{text}");
+                }
+                let rows: Vec<_> = ["Параметры игры", "Управление"]
+                    .into_iter()
+                    .map(|label| text.lines().position(|line| line.contains(label)).unwrap())
+                    .collect();
+                assert_eq!(
+                    section_rows.get_or_insert(rows.clone()),
+                    &rows,
+                    "Панели не должны сдвигаться"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn minimum_window_displays_every_lobby_screen() {
+    let now = Instant::now();
+    let node = Node::new(now, 42, 1);
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    let mut terminal = minimum_terminal();
+    for (screen, label) in [
+        (Screen::Lobby, "Доступные игры"),
+        (Screen::Create, "Новая игра"),
+        (Screen::EditName, "Ваше имя"),
+    ] {
+        ui.screen = screen;
+        terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains(label), "{text}");
+        assert!(!text.contains("Терминал слишком мал"), "{text}");
+    }
+}
+
+#[test]
+fn undersized_window_reports_the_same_requirement_on_every_screen() {
+    use crate::catalog::GameKey;
+
+    let now = Instant::now();
+    let mut node = Node::new(now, 42, 1);
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    let area = minimum_terminal().backend().buffer().area;
+    let requirement = format!("Нужно:   {} × {}", area.width, area.height);
+    for (width, height) in [(area.width - 1, area.height), (area.width, area.height - 1)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        for screen in [Screen::Lobby, Screen::Create, Screen::EditName] {
+            ui.screen = screen;
+            terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+            let text = frame_text(&terminal);
+            for label in [
+                "Терминал слишком мал",
+                "Увеличьте окно терминала",
+                &requirement,
+            ] {
+                assert!(text.contains(label), "{text}");
+            }
+        }
+        node.command(
+            now,
+            Command::Join {
+                key: GameKey {
+                    name: "test".into(),
+                    addr: "127.0.0.1:4000".parse().unwrap(),
+                },
+                player: "Игрок".into(),
+                status: PlayerStatus::Viewing,
+            },
+        );
+        assert_eq!(node.phase(), PhaseKind::Joining);
+        for in_game in [false, true] {
+            if in_game {
+                node.command(now, Command::Leave);
+                host(&mut node, now);
+            }
+            terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+            let text = frame_text(&terminal);
+            assert!(text.contains("Терминал слишком мал"), "{text}");
+            assert!(text.contains(&requirement), "{text}");
+        }
+        node.command(now, Command::Leave);
+    }
+}
+
+#[test]
+fn tiny_window_is_blank_only_when_even_the_warning_cannot_fit() {
+    let now = Instant::now();
+    let node = Node::new(now, 42, 1);
+    let mut ui = Ui::with_animations("Игрок".into(), false);
+    for (width, height, blank) in [
+        (1, 1, true),
+        (19, 10, true),
+        (30, 2, true),
+        (20, 10, false),
+        (30, 3, false),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
+        let text = frame_text(&terminal);
+        assert_eq!(text.trim().is_empty(), blank, "{width} × {height}: {text}");
+    }
+}
+
 #[test]
 fn game_controls_are_visible_at_minimum_window_size() {
     let now = Instant::now();
     let mut node = Node::new(now, 42, 1);
     host(&mut node, now);
     let mut ui = Ui::with_animations("Игрок".into(), false);
-    let (width, height, _) = ui.min_size(&node);
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut terminal = minimum_terminal();
     terminal.draw(|f| ui.draw(f, &node, now, false)).unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content
-        .chunks(width as usize)
-        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = frame_text(&terminal);
     assert!(text.contains("Управление"));
     assert!(text.contains("Ctrl+C — закрыть приложение"));
     assert!(text.contains("Вы играете"));
